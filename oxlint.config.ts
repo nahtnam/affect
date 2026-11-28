@@ -42,8 +42,6 @@ export default defineConfig({
       // The infrastructure launcher uses native process and stdio at its executable boundary.
       files: ['scripts/alchemy-deploy.ts'],
       rules: {
-        'effecttsgo/async-function': 'off',
-        'effecttsgo/global-fetch': 'off',
         'effecttsgo/node-builtin-import': 'off',
       },
     },

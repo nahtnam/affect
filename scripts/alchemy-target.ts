@@ -56,6 +56,7 @@ export const alchemyTarget = ({
     worker,
     hostname,
     origin: `https://${hostname}`,
+    repositoryDescription: 'Provisioned by Affect Alchemy',
     repository: `${target.owner}/${target.project}`,
     mailDomain: `mail.${target.project}.${target.zone}`,
   }

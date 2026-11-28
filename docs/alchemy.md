@@ -4,9 +4,9 @@ Alchemy v2 uses Effect for its infrastructure engine. The root stack declares th
 
 ## Set up credentials once
 
-Use a Cloudflare account with an active DNS zone you own, Workers, and Email Sending enabled. To create private previews, enroll the account in Cloudflare Zero Trust. Use a Cloudflare Alchemy profile for that account with permission to deploy Workers and static assets, manage their custom domains and Access applications, provision Email Sending and account tokens, and initialize or access the Alchemy state store. Sign in to GitHub with `gh auth login` and select the GitHub CLI credential source in your Alchemy profile. That identity needs permission to create private repositories and set their options under the chosen owner.
+Use a Cloudflare account with an active DNS zone you own, Workers, and Email Sending enabled. To create private previews, enroll the account in Cloudflare Zero Trust. Use a Cloudflare Alchemy profile for that account with permission to deploy Workers and static assets, manage their custom domains and Access applications, provision Email Sending and account tokens, and initialize or access the Alchemy state store. Sign in to GitHub.com with `gh auth login`. The launcher uses that identity for setup checks and passes its token to Alchemy. That identity needs permission to create private repositories and set their options under the chosen owner.
 
-Put these values in your shell or an owner-readable `.env.alchemy.local` at the repository root. Keep that file out of Git. Use a Convex team access token for the exact team you intend to provision. The launcher checks the token's team before applying the stack.
+Put these values in your shell or an owner-readable `.env.alchemy.local` at the repository root. Keep that file out of Git. Values in the file take precedence over shell values for the listed settings. Use a Convex team access token for the exact team you intend to provision. The stack checks the token's team before provisioning project resources.
 
 | Setting                                     | Value                                                                                            |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------ |
@@ -30,11 +30,11 @@ With the pinned Bun and Node installed, run `bun install --frozen-lockfile` once
 MISE_NO_ENV=1 bash scripts/mise.sh exec -- bun run infra:deploy my-app
 ```
 
-This applies the production stack, then pushes the checked-out commit to `main` if Alchemy created an empty repository. It adds an `origin` only if the checkout has none. If the target already has commits, production requires the commit already on its `main`. Use a fresh slug for new projects. Existing infrastructure and state migration require a separate adoption procedure.
+This applies the production stack, then pushes the checked-out commit to `main` if Alchemy created an empty repository. It adds an `origin` only if the checkout has none. If the target already has commits, production requires the commit already on its `main`. Use a fresh slug for new projects. The launcher only reuses private repositories marked as provisioned by this stack. Existing infrastructure and state migration require a separate adoption procedure. If state is lost, recover it before retrying. Retained mail resources require explicit adoption.
 
 For a Patchworks-managed app, use `patchworks create` from the Affect template first, then run the same deploy command inside the new project. Patchworks carries subsequent stack and script changes as source updates. Review the update PR, merge it, and deploy the resulting commit. Resource names and stage identities stay stable for the same project and account settings.
 
-To deploy a PR preview, check out its trusted commit in the new repository and run:
+To deploy a PR preview, check out its trusted head commit in the new repository and run:
 
 ```sh
 MISE_NO_ENV=1 bash scripts/mise.sh exec -- bun run infra:deploy my-app pr-42
@@ -42,15 +42,15 @@ MISE_NO_ENV=1 bash scripts/mise.sh exec -- bun run infra:deploy my-app pr-42
 
 This reuses the provisioned project and mail subdomain, creates an isolated Convex preview, and attaches Cloudflare Access to a separate Worker. It sets the exact preview hostname as the frontend origin and Convex trusted origin. Preview sign-in uses real email OTP. GitHub Actions continues to run the repository's checks. Operators deploy previews and production from their signed-in machine, so deployment credentials do not have to be copied to GitHub. Use trusted source only. Run one deployment per stack and stage at a time. Convex preview deployments can expire, and a Cloudflare preview Worker remains until explicitly retired.
 
-After deploy, open the returned HTTPS URL and exercise OTP sign-in and the protected app. DNS, TLS, and sender readiness are provider operations, so an applied stack can precede their availability. The draft has local Worker evidence only. Fresh-account provisioning, external OTP delivery, and a no-op second apply still need a hosted rehearsal. Worker-side tracing delivery is also unverified.
+After deploy, open the returned HTTPS URL and exercise OTP sign-in and the protected app. DNS, TLS, and sender readiness are provider operations, so an applied stack can precede their availability. The draft has local Worker evidence only. Fresh-account provisioning, external OTP delivery, and a no-op second apply still need a hosted rehearsal. Worker-side tracing is disabled on this adapter.
 
 ## How environment values flow
 
-| Destination                              | Values                                                                                                                                                                         |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Convex backend                           | A stable per-stage Better Auth secret, a scoped Cloudflare Email Sending token, sender address and display name, exact web origin and trusted origins, optional PostHog config |
-| Cloudflare Worker and Vite browser build | Canonical Convex deployment and HTTP-action URLs, exact web origin, optional public PostHog values                                                                             |
-| Provisioning process                     | Alchemy credentials, GitHub sign-in, and the Convex team access token                                                                                                          |
+| Destination                              | Values                                                                                                                                                                                          |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Convex backend                           | A stable per-stage Better Auth secret, an account-level token restricted to Email Sending Write, sender address and display name, exact web origin and trusted origins, optional PostHog config |
+| Cloudflare Worker and Vite browser build | Canonical Convex deployment and HTTP-action URLs, exact web origin, optional public PostHog values                                                                                              |
+| Provisioning process                     | Alchemy credentials, GitHub sign-in, and the Convex team access token                                                                                                                           |
 
 The stack declares the values once and connects outputs to consumers. The email API token and auth signing secret reach Convex through Alchemy and stay out of the app bundle. The Worker needs no runtime decryption key for its current configuration. Convex keeps Better Auth and its data. Avoid exposing raw Alchemy state, which contains access to secrets. Do not add deployment secrets to Vite's `VITE_` namespace.
 

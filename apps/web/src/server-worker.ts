@@ -1,6 +1,4 @@
-import { createServerEntry } from '@tanstack/react-start/server-entry'
-
-import handler from './server-handler'
+import handler, { createServerEntry } from '@tanstack/react-start/server-entry'
 
 export default createServerEntry({
   fetch(request, options) {

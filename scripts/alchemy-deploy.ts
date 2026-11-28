@@ -1,11 +1,40 @@
 import { spawnSync } from 'node:child_process'
-import { statSync } from 'node:fs'
-import { argv, env, execPath, loadEnvFile, stderr, stdout } from 'node:process'
-import { Array, Option, Record, Schema, String, pipe } from 'effect'
+import { readFileSync, statSync } from 'node:fs'
+import { argv, env, execPath, stderr, stdout } from 'node:process'
+import { Array, Option, Record, String, pipe } from 'effect'
+import { parseEnv } from 'node:util'
 
 import { alchemyTarget } from './alchemy-target'
 
-const convexTeamToken = Schema.Struct({ type: Schema.Literal('teamToken'), teamId: Schema.Int })
+const configKeys = [
+  'AFFECT_GITHUB_OWNER',
+  'AFFECT_CLOUDFLARE_ZONE',
+  'AFFECT_CLOUDFLARE_ZONE_ID',
+  'AFFECT_CONVEX_TEAM_ID',
+  'AFFECT_PREVIEW_EMAILS',
+  'AFFECT_EMAIL_FROM_NAME',
+  'AFFECT_POSTHOG_HOST',
+  'AFFECT_POSTHOG_KEY',
+  'ALCHEMY_PROFILE',
+  'CLOUDFLARE_ACCOUNT_ID',
+  'CLOUDFLARE_API_TOKEN',
+  'CONVEX_ACCESS_TOKEN',
+] as const
+
+const config = () => {
+  const path = '.env.alchemy.local'
+
+  const file =
+    statSync(path, { throwIfNoEntry: false }) === undefined
+      ? {}
+      : parseEnv(readFileSync(path, 'utf-8'))
+
+  return Record.fromEntries(
+    Array.map((key: (typeof configKeys)[number]) => [key, file[key] ?? env[key]] as const)(
+      configKeys,
+    ),
+  )
+}
 
 const gitHubAuth = ['-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential']
 
@@ -20,6 +49,40 @@ const git = (args: string[], capture = false) => {
   }
 
   return String.trim(result.stdout ?? '')
+}
+
+const gh = (args: string[]) =>
+  spawnSync('gh', args, {
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+
+const githubIdentity = (owner: string) => {
+  const token = gh(['auth', 'token', '--hostname', 'github.com'])
+  const login = gh(['api', '--hostname', 'github.com', 'user', '--jq', '.login'])
+
+  if (token.status !== 0 || login.status !== 0) {
+    throw new Error('Sign in to GitHub.com with gh before deploying.')
+  }
+
+  if (String.toLowerCase(String.trim(login.stdout)) !== String.toLowerCase(owner)) {
+    const membership = gh([
+      'api',
+      '--hostname',
+      'github.com',
+      `user/memberships/orgs/${owner}`,
+      '--jq',
+      '.state',
+    ])
+
+    if (membership.status !== 0 || String.trim(membership.stdout) !== 'active') {
+      throw new Error(
+        'The GitHub identity must own the target personal account or belong to the target organization.',
+      )
+    }
+  }
+
+  return String.trim(token.stdout)
 }
 
 const checkRepository = (target: ReturnType<typeof alchemyTarget>, revision: string) => {
@@ -47,7 +110,14 @@ const checkRepository = (target: ReturnType<typeof alchemyTarget>, revision: str
 
   const gitHubApi = spawnSync(
     'gh',
-    ['api', '--hostname', 'github.com', `repos/${target.repository}`, '--silent'],
+    [
+      'api',
+      '--hostname',
+      'github.com',
+      `repos/${target.repository}`,
+      '--jq',
+      '[.private, .description] | @tsv',
+    ],
     { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] },
   )
 
@@ -57,6 +127,27 @@ const checkRepository = (target: ReturnType<typeof alchemyTarget>, revision: str
     }
 
     throw new Error('Unable to verify the target GitHub repository with gh.')
+  }
+
+  if (String.trim(gitHubApi.stdout) !== `true\t${target.repositoryDescription}`) {
+    throw new Error(
+      'The target repository already exists outside this bootstrap. Use a new slug or migrate it separately.',
+    )
+  }
+
+  if (!target.production) {
+    const pr = gh([
+      'api',
+      '--hostname',
+      'github.com',
+      `repos/${target.repository}/pulls/${String.slice(3)(target.stage)}`,
+      '--jq',
+      '.head.sha',
+    ])
+
+    if (pr.status !== 0 || String.trim(pr.stdout) !== revision) {
+      throw new Error('Preview deployment requires the exact pull request head.')
+    }
   }
 
   const upstream = git([...gitHubAuth, 'ls-remote', repositoryUrl], true)
@@ -81,40 +172,16 @@ const checkRepository = (target: ReturnType<typeof alchemyTarget>, revision: str
   }
 }
 
-const verifyTeam = async (teamId: string, token: string) => {
-  const response = await fetch('https://api.convex.dev/v1/token_details', {
-    headers: { Authorization: `Bearer ${token}` },
-    signal: AbortSignal.timeout(10_000),
-  })
-
-  const credential = response.ok
-    ? Schema.decodeUnknownOption(convexTeamToken)(await response.json())
-    : undefined
-
-  if (credential?._tag !== 'Some' || credential.value.teamId.toString() !== teamId) {
-    throw new Error('Convex did not confirm the configured team for this token.')
-  }
-}
-
-const main = async () => {
+const main = () => {
   const [project, stage = 'prod', extra] = argv.slice(2)
 
   if (project === undefined || extra !== undefined) {
     throw new Error('Usage: bun run infra:deploy <project-slug> [prod|pr-123]')
   }
 
-  const configFile = '.env.alchemy.local'
-
-  if (statSync(configFile, { throwIfNoEntry: false }) !== undefined) {
-    loadEnvFile(configFile)
-  }
-
-  const target = alchemyTarget({ project, stage, env })
-  const convexToken = String.trim(env['CONVEX_ACCESS_TOKEN'] ?? '')
-
-  if (convexToken === '') {
-    throw new Error('Set CONVEX_ACCESS_TOKEN to a token for the intended Convex team.')
-  }
+  const settings = config()
+  const target = alchemyTarget({ project, stage, env: settings })
+  const githubToken = githubIdentity(target.owner)
 
   if (git(['status', '--porcelain'], true) !== '') {
     throw new Error('Deploy from a clean checkout so the deployed code matches a commit.')
@@ -123,17 +190,8 @@ const main = async () => {
   const revision = git(['rev-parse', 'HEAD'], true)
   const { repositoryUrl, seedRepository, hasOrigin } = checkRepository(target, revision)
 
-  await verifyTeam(target.teamId, convexToken)
-
   stdout.write(
     `GitHub ${target.repository}, Cloudflare account ${target.accountId} zone ${target.zone}, Convex team ${target.teamId} project ${target.project}, stage ${stage}, revision ${revision}.\n`,
-  )
-
-  // Ignore ambient local-development Vite values during infrastructure builds.
-  const deployEnv = pipe(
-    Record.toEntries(env),
-    Array.filter(([name]) => !String.startsWith('VITE_')(name)),
-    Record.fromEntries,
   )
 
   const result = spawnSync(
@@ -151,10 +209,14 @@ const main = async () => {
     ],
     {
       env: {
-        ...deployEnv,
+        ...settings,
+        PATH: env['PATH'],
+        HOME: env['HOME'],
+        USER: env['USER'],
+        TMPDIR: env['TMPDIR'],
+        GITHUB_TOKEN: githubToken,
         AFFECT_PROJECT_NAME: project,
         AFFECT_ALCHEMY_STAGE: stage,
-        CONVEX_ACCESS_TOKEN: convexToken,
       },
       stdio: 'inherit',
     },
@@ -185,7 +247,7 @@ const main = async () => {
 }
 
 try {
-  await main()
+  main()
 } catch (error) {
   stderr.write(`${error instanceof Error ? error.message : 'Affect deployment failed.'}\n`)
   process.exitCode = 1

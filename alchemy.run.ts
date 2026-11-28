@@ -5,27 +5,60 @@ import * as GitHub from '@alchemy.run/github'
 import * as Convex from '@samebase/alchemy-convex'
 import * as Alchemy from 'alchemy'
 import { map as mapOutput } from 'alchemy/Output'
-import { Array, Config, Effect, Layer, Option, Redacted, String } from 'effect'
+import { FetchHttpClient, HttpClient, HttpClientRequest } from 'effect/http'
+import { Array as Arr, Config, Effect, Layer, Option, Redacted, Schema, String } from 'effect'
 
 import { alchemyTarget } from './scripts/alchemy-target'
 
 const project = env['AFFECT_PROJECT_NAME']
 const target = alchemyTarget({ project, stage: env['AFFECT_ALCHEMY_STAGE'] ?? '', env })
 
-const credentials = Convex.fromValues({
-  accessToken: Redacted.make(env['CONVEX_ACCESS_TOKEN'] ?? ''),
-})
+const accessToken = env['CONVEX_ACCESS_TOKEN']
+
+if (accessToken === undefined || accessToken === '') {
+  throw new Error('A Convex team access token is required.')
+}
+
+const credentials = Convex.fromValues({ accessToken: Redacted.make(accessToken) })
+
+const verifyTeam = Effect.gen(function* verifyTeam() {
+  const client = yield* HttpClient.HttpClient
+
+  const response = yield* client.execute(
+    HttpClientRequest.get('https://api.convex.dev/v1/token_details').pipe(
+      HttpClientRequest.bearerToken(accessToken),
+    ),
+  )
+
+  const body = yield* response.json
+
+  const team = Schema.decodeUnknownOption(
+    Schema.Struct({ type: Schema.Literal('teamToken'), teamId: Schema.Int }),
+  )(body)
+
+  if (
+    response.status !== 200 ||
+    Option.isNone(team) ||
+    team.value.teamId.toString() !== target.teamId
+  ) {
+    return yield* Effect.die(
+      new Error('Convex did not confirm the configured team for this token.'),
+    )
+  }
+
+  return team.value.teamId
+}).pipe(Effect.timeout('10 seconds'), Effect.orDie)
 
 export default Alchemy.Stack(
-  `affect-${target.accountId}-${target.teamId}-${String.replace('/', '-')(String.toLowerCase(target.repository))}`,
+  `affect-${target.accountId}-${target.teamId}-${String.toLowerCase(target.owner)}_${target.project}`,
   {
     providers: Layer.mergeAll(
       Cloudflare.providers(),
       GitHub.providers(),
       Convex.providers(credentials),
       Alchemy.RandomProvider(),
-    ),
-    state: Cloudflare.state(),
+    ).pipe(Layer.provideMerge(FetchHttpClient.layer)),
+    state: Cloudflare.state({ accountId: target.accountId }),
   },
   Effect.gen(function* stack() {
     const { stage } = yield* Alchemy.Stack
@@ -34,6 +67,18 @@ export default Alchemy.Stack(
     if (stage !== target.stage || accountId !== target.accountId) {
       return yield* Effect.die(
         new Error('Alchemy stage or Cloudflare account differs from the requested target.'),
+      )
+    }
+
+    yield* verifyTeam
+
+    const zone = yield* Cloudflare.Zone.findZoneByName({ accountId, name: target.zone }).pipe(
+      Effect.orDie,
+    )
+
+    if (zone?.id !== target.zoneId) {
+      return yield* Effect.die(
+        new Error('Cloudflare did not confirm the zone name and ID for this account.'),
       )
     }
 
@@ -52,10 +97,12 @@ export default Alchemy.Stack(
 
     const previewEmails = target.production
       ? []
-      : Array.map(String.trim)(String.split(previewAllowlist, ','))
+      : Arr.map(String.trim)(String.split(previewAllowlist, ','))
 
     if (
-      Array.some((email: string) => !/^[^\s@*,]+@[^\s@*,]+\.[^\s@*,]+$/u.test(email))(previewEmails)
+      !Schema.is(
+        Schema.Array(Schema.String.check(Schema.isPattern(/^[^\s@*,]+@[^\s@*,]+\.[^\s@*,]+$/u))),
+      )(previewEmails)
     ) {
       return yield* Effect.die(
         new Error('AFFECT_PREVIEW_EMAILS must contain full email addresses.'),
@@ -67,6 +114,7 @@ export default Alchemy.Stack(
         owner: target.owner,
         name: target.project,
         visibility: 'private',
+        description: target.repositoryDescription,
         hasProjects: false,
         hasWiki: false,
         defaultBranch: 'main',
@@ -164,7 +212,7 @@ export default Alchemy.Stack(
               policies: [
                 {
                   decision: 'allow',
-                  include: Array.map((email: string) => ({ email }))(previewEmails),
+                  include: Arr.map((email: string) => ({ email }))(previewEmails),
                 },
               ],
             },
