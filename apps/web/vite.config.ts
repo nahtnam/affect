@@ -11,8 +11,7 @@ import { createEncryptedProfilePlugin } from './vite/encrypted-profile-plugin'
 import { createLoopbackHostGuard } from './vite/loopback-host-guard'
 import { resolveServerOptions } from './vite/server-options'
 
-export default defineConfig(({ command, isPreview }) => {
-  const keyless = command === 'serve' && isPreview !== true && process.env['AFFECT_LOCAL'] === '1'
+const nodeProfile = (command: 'build' | 'serve') => {
   const requestedProfile = process.env['VERCEL_ENV']
 
   const vercelPreviewBuild =
@@ -34,6 +33,16 @@ export default defineConfig(({ command, isPreview }) => {
     vercelPreviewBuild &&
     assertEncryptedProfile({ source: readFileSync(`${profileDirectory}.env`, 'utf-8'), profile })
 
+  return { profile, profileDirectory, previewInbox }
+}
+
+export default defineConfig(({ command, isPreview }) => {
+  // Alchemy's Vite provider sets this before loading the config in its build process.
+  const worker = process.env['ALCHEMY_CLOUDFLARE_VITE_INJECTED'] === '1'
+  const keyless = command === 'serve' && isPreview !== true && process.env['AFFECT_LOCAL'] === '1'
+  const profile = worker ? undefined : nodeProfile(command)
+  const previewInbox = profile?.previewInbox ?? false
+
   const { host, port, portlessHost, portlessAuthority } = resolveServerOptions({
     command,
     isPreview,
@@ -46,7 +55,7 @@ export default defineConfig(({ command, isPreview }) => {
 
   return {
     define: { 'import.meta.env.AFFECT_PREVIEW_INBOX': String(previewInbox) },
-    envDir: keyless ? false : '.',
+    envDir: keyless || worker ? false : '.',
     resolve: { tsconfigPaths: true },
     server: {
       host,
@@ -82,9 +91,10 @@ export default defineConfig(({ command, isPreview }) => {
       }),
       createLoopbackHostGuard(portlessAuthority),
       tailwindcss(),
-      tanstackStart(),
-      !keyless && createEncryptedProfilePlugin({ profileDirectory, profile }),
+      tanstackStart(worker ? { server: { entry: './server-worker.ts' } } : {}),
+      !keyless && profile !== undefined && createEncryptedProfilePlugin(profile),
       !keyless &&
+        profile !== undefined &&
         nitro({
           serverDir: 'server',
           handlers: previewInbox
@@ -99,7 +109,9 @@ export default defineConfig(({ command, isPreview }) => {
             : [],
           // Keep dotenvx's CommonJS dependencies native in Node server artifacts.
           traceDeps: ['@dotenvx/dotenvx'],
-          serverAssets: [{ baseName: 'affect-profile', dir: profileDirectory, pattern: '.env' }],
+          serverAssets: [
+            { baseName: 'affect-profile', dir: profile.profileDirectory, pattern: '.env' },
+          ],
           routeRules: {
             '/**': {
               headers: {
