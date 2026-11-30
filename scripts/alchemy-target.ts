@@ -42,7 +42,7 @@ export const alchemyTarget = ({
   })
 
   if (input._tag === 'None') {
-    throw new Error('Invalid project slug, stage, or target settings. See docs/alchemy.md.')
+    throw new Error('Invalid project slug, stage, or target settings.')
   }
 
   const target = input.value
