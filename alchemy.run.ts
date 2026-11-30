@@ -8,11 +8,7 @@ import { map as mapOutput } from 'alchemy/Output'
 import { FetchHttpClient, HttpClient, HttpClientRequest } from 'effect/http'
 import { Array as Arr, Config, Effect, Layer, Option, Redacted, Schema, String } from 'effect'
 
-import {
-  alchemyPreviewEmails,
-  alchemyTarget,
-  isAlchemyEmailAddress,
-} from './scripts/alchemy-target'
+import { alchemyTarget, isAlchemyEmailAddress, previewIngressIssue } from './scripts/alchemy-target'
 
 const project = env['AFFECT_PROJECT_NAME']
 const target = alchemyTarget({ project, stage: env['AFFECT_ALCHEMY_STAGE'] ?? '', env })
@@ -41,7 +37,7 @@ const rehearsalEmail = target.rehearsal ? rehearsalMail() : undefined
 const managedEmail = Effect.gen(function* managedEmail() {
   const sender = target.production
     ? yield* Cloudflare.Email.SendingSubdomain('Mail', {
-        zoneId: target.zoneId,
+        zoneId: target.routing.zoneId,
         name: target.mailDomain,
         previewEnabled: false,
       }).pipe(Alchemy.RemovalPolicy.retain())
@@ -106,6 +102,181 @@ const verifyTeam = Effect.gen(function* verifyTeam() {
   return team.value.teamId
 }).pipe(Effect.timeout('10 seconds'), Effect.orDie)
 
+const readCloudflare = Effect.fnUntraced(function* readCloudflare(path: string) {
+  const auth = yield* Cloudflare.CloudflareEnvironment.current
+  const client = yield* HttpClient.HttpClient
+
+  const request = HttpClientRequest.get(
+    `https://api.cloudflare.com/client/v4/accounts/${target.accountId}/${path}`,
+  )
+
+  const authorized =
+    auth.type === 'apiKey'
+      ? request.pipe(
+          HttpClientRequest.setHeaders({
+            'X-Auth-Email': Redacted.value(auth.email),
+            'X-Auth-Key': Redacted.value(auth.apiKey),
+          }),
+        )
+      : request.pipe(
+          HttpClientRequest.bearerToken(
+            Redacted.value(auth.type === 'oauth' ? auth.accessToken : auth.apiToken),
+          ),
+        )
+
+  const response = yield* client.execute(authorized)
+  const body = yield* response.json
+
+  return { status: response.status, body }
+})
+
+const verifyRouting = Effect.gen(function* verifyRouting() {
+  const { routing } = target
+
+  if (routing.kind === 'custom') {
+    const zone = yield* Cloudflare.Zone.findZoneByName({
+      accountId: target.accountId,
+      name: routing.zone,
+    })
+
+    if (zone?.id !== routing.zoneId) {
+      return yield* Effect.die(
+        new Error('Cloudflare did not confirm the configured DNS zone for this account.'),
+      )
+    }
+
+    return yield* Effect.void
+  }
+
+  const { status, body } = yield* readCloudflare('workers/subdomain')
+
+  const observed = Schema.decodeUnknownOption(
+    Schema.Struct({
+      success: Schema.Literal(true),
+      result: Schema.Struct({ subdomain: Schema.String }),
+    }),
+  )(body)
+
+  if (
+    status !== 200 ||
+    Option.isNone(observed) ||
+    observed.value.result.subdomain !== routing.subdomain
+  ) {
+    return yield* Effect.die(
+      new Error(
+        'AFFECT_WORKERS_SUBDOMAIN must match the configured workers.dev account namespace.',
+      ),
+    )
+  }
+
+  return yield* Effect.void
+}).pipe(Effect.timeout('10 seconds'), Effect.orDie)
+
+const verifyPreviewIngress = Effect.gen(function* verifyPreviewIngress() {
+  if (target.production) {
+    return yield* Effect.void
+  }
+
+  const [routes, script] = yield* Effect.all(
+    [
+      readCloudflare(`workers/domains?service=${target.worker}`),
+      readCloudflare(`workers/scripts/${target.worker}/subdomain`),
+    ],
+    { concurrency: 2 },
+  )
+
+  const domains = Schema.decodeUnknownOption(
+    Schema.Struct({
+      success: Schema.Literal(true),
+      result: Schema.Array(
+        Schema.Struct({
+          hostname: Schema.String,
+          previews_enabled: Schema.optionalKey(Schema.Boolean),
+        }),
+      ),
+      result_info: Schema.optionalKey(
+        Schema.Struct({ total_pages: Schema.optionalKey(Schema.Int) }),
+      ),
+    }),
+  )(routes.body)
+
+  const flags = Schema.decodeUnknownOption(
+    Schema.Struct({
+      success: Schema.Literal(true),
+      result: Schema.Struct({ enabled: Schema.Boolean, previews_enabled: Schema.Boolean }),
+    }),
+  )(script.body)
+
+  const failure = Schema.decodeUnknownOption(
+    Schema.Struct({ errors: Schema.Array(Schema.Struct({ code: Schema.Int })) }),
+  )(script.body)
+
+  const absent =
+    script.status === 404 &&
+    Option.isSome(failure) &&
+    Arr.some<{ code: number }>(({ code }) => code === 10_007)(failure.value.errors)
+
+  if (
+    routes.status !== 200 ||
+    Option.isNone(domains) ||
+    (domains.value.result_info?.total_pages ?? 1) > 1 ||
+    (!absent && (script.status !== 200 || Option.isNone(flags)))
+  ) {
+    return yield* Effect.die(new Error('Cloudflare did not confirm the existing preview routes.'))
+  }
+
+  const existingFlags = absent
+    ? { enabled: false, previews_enabled: false }
+    : Option.getOrThrow(flags).result
+
+  const issue = previewIngressIssue({
+    target,
+    workersDev: existingFlags,
+    domains: domains.value.result,
+  })
+
+  if (issue !== null) {
+    return yield* Effect.die(new Error(issue))
+  }
+
+  return yield* Effect.void
+}).pipe(Effect.timeout('10 seconds'), Effect.orDie)
+
+const previewAccess = Effect.gen(function* previewAccess() {
+  const { previewAccess: access } = target
+
+  if (access === undefined || access.kind === 'public') {
+    return null
+  }
+
+  // Read an existing IdP. Application deploys should not change account login settings.
+  const idp = Cloudflare.Access.IdentityProvider.lookup({
+    type: access.kind === 'cloudflare' ? 'cloudflare' : 'onetimepin',
+  })
+
+  const membership = { cloudflareAccountMember: target.accountId }
+  const emailRules = Arr.map((email: string) => ({ email }))(access.emails)
+
+  const policy =
+    access.kind === 'email'
+      ? { include: emailRules }
+      : {
+          include: emailRules.length === 0 ? [membership] : emailRules,
+          require: emailRules.length === 0 ? [] : [membership],
+        }
+
+  return yield* Cloudflare.Access.Application(
+    target.rehearsal ? 'RehearsalAccess' : 'PreviewAccess',
+    {
+      type: 'self_hosted',
+      domain: target.hostname,
+      allowedIdps: [idp.identityProviderId],
+      autoRedirectToIdentity: true,
+      policies: [{ decision: 'allow', ...policy }],
+    },
+  )
+})
+
 const stackName = `affect-${target.accountId}-${target.teamId}-${String.toLowerCase(target.owner)}_${target.project}`
 
 export default Alchemy.Stack(
@@ -134,16 +305,8 @@ export default Alchemy.Stack(
     }
 
     yield* verifyTeam
-
-    const zone = yield* Cloudflare.Zone.findZoneByName({ accountId, name: target.zone }).pipe(
-      Effect.orDie,
-    )
-
-    if (zone?.id !== target.zoneId) {
-      return yield* Effect.die(
-        new Error('Cloudflare did not confirm the zone name and ID for this account.'),
-      )
-    }
+    yield* verifyRouting
+    yield* verifyPreviewIngress
 
     const posthogHost = yield* Config.option(Config.String('AFFECT_POSTHOG_HOST'))
     const posthogKey = yield* Config.option(Config.String('AFFECT_POSTHOG_KEY'))
@@ -155,10 +318,6 @@ export default Alchemy.Stack(
     }
 
     const senderName = yield* Config.option(Config.String('AFFECT_EMAIL_FROM_NAME'))
-
-    const previewAllowlist = target.production ? '' : yield* Config.String('AFFECT_PREVIEW_EMAILS')
-
-    const previewEmails = target.production ? [] : alchemyPreviewEmails(previewAllowlist)
 
     if (target.production) {
       yield* GitHub.Repository('Repository', {
@@ -221,43 +380,27 @@ export default Alchemy.Stack(
       })
     }
 
-    const policies = [
-      {
-        decision: 'allow' as const,
-        include: Arr.map((email: string) => ({ email }))(previewEmails),
-      },
-    ]
+    const access = yield* previewAccess
+    const { routing } = target
 
-    const rehearsalAccess = target.rehearsal
-      ? yield* Cloudflare.Access.Application('RehearsalAccess', {
-          type: 'self_hosted',
-          domain: target.hostname,
-          policies,
-        })
-      : undefined
+    // Referencing the Access output sequences route enablement after its policy is applied.
+    const workersDevEnabled = access?.applicationId.pipe(mapOutput(() => true)) ?? true
 
-    const websiteConfig = {
+    const website = yield* Cloudflare.Website.Vite('Website', {
       rootDir: './apps/web',
       name: target.worker,
-      domain: { name: rehearsalAccess?.domain ?? target.hostname, zoneId: target.zoneId },
-      workersDev: { enabled: false, previewsEnabled: false },
+      domain:
+        routing.kind === 'custom'
+          ? { name: access?.domain ?? target.hostname, zoneId: routing.zoneId }
+          : null,
+      workersDev: {
+        enabled: routing.kind === 'workers.dev' && workersDevEnabled,
+        previewsEnabled: false,
+      },
       compatibility: { date: '2026-10-26', flags: ['nodejs_compat'] },
       memo: { lockfile: true },
       env: publicEnv,
-    }
-
-    const website = yield* Cloudflare.Website.Vite(
-      'Website',
-      target.production || target.rehearsal
-        ? websiteConfig
-        : {
-            ...websiteConfig,
-            access: {
-              previews: false,
-              policies,
-            },
-          },
-    )
+    })
 
     return {
       repository: `https://github.com/${target.repository}`,

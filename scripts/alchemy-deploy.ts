@@ -4,7 +4,7 @@ import { argv, env, execPath, stderr, stdout } from 'node:process'
 import { Array, Option, Record, String, pipe } from 'effect'
 import { parseEnv } from 'node:util'
 
-import { alchemyPreviewEmails, alchemyTarget, isAlchemyEmailAddress } from './alchemy-target'
+import { alchemyTarget, isAlchemyEmailAddress } from './alchemy-target'
 
 const configKeys = [
   'AFFECT_GITHUB_OWNER',
@@ -12,6 +12,9 @@ const configKeys = [
   'AFFECT_CLOUDFLARE_ZONE_ID',
   'AFFECT_CONVEX_TEAM_ID',
   'AFFECT_REHEARSAL_REPOSITORY',
+  'AFFECT_PREVIEW_HOST',
+  'AFFECT_WORKERS_SUBDOMAIN',
+  'AFFECT_PREVIEW_ACCESS',
   'AFFECT_PREVIEW_EMAILS',
   'AFFECT_EMAIL_FROM_NAME',
   'AFFECT_POSTHOG_HOST',
@@ -235,8 +238,6 @@ const main = () => {
     if (String.trim(rehearsalEmail['AFFECT_REHEARSAL_EMAIL_TOKEN'] ?? '') === '') {
       throw new Error('AFFECT_REHEARSAL_EMAIL_TOKEN is required for a rehearsal.')
     }
-
-    alchemyPreviewEmails(settings['AFFECT_PREVIEW_EMAILS'])
   }
 
   const githubToken = githubIdentity(target.owner)
@@ -252,8 +253,15 @@ const main = () => {
   const revision = git(['rev-parse', 'HEAD'], true)
   const { repositoryUrl, seedRepository, hasOrigin } = checkRepository(target, revision)
 
+  const route =
+    target.routing.kind === 'custom'
+      ? `zone ${target.routing.zone} (${target.routing.zoneId})`
+      : `workers.dev subdomain ${target.routing.subdomain}`
+
+  const access = target.production ? '' : ` with ${target.previewAccess.kind} preview access`
+
   stdout.write(
-    `GitHub ${target.repository}, Cloudflare account ${target.accountId} zone ${target.zone}, Convex team ${target.teamId} project ${target.project}, stage ${stage}, revision ${revision}.\n`,
+    `GitHub ${target.repository}, Cloudflare account ${target.accountId} ${route}, Convex team ${target.teamId} project ${target.project}, stage ${stage}, revision ${revision}. Site ${target.origin}${access}.\n`,
   )
 
   const result = spawnSync(
