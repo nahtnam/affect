@@ -4,13 +4,14 @@ import { argv, env, execPath, stderr, stdout } from 'node:process'
 import { Array, Option, Record, String, pipe } from 'effect'
 import { parseEnv } from 'node:util'
 
-import { alchemyTarget } from './alchemy-target'
+import { alchemyPreviewEmails, alchemyTarget, isAlchemyEmailAddress } from './alchemy-target'
 
 const configKeys = [
   'AFFECT_GITHUB_OWNER',
   'AFFECT_CLOUDFLARE_ZONE',
   'AFFECT_CLOUDFLARE_ZONE_ID',
   'AFFECT_CONVEX_TEAM_ID',
+  'AFFECT_REHEARSAL_REPOSITORY',
   'AFFECT_PREVIEW_EMAILS',
   'AFFECT_EMAIL_FROM_NAME',
   'AFFECT_POSTHOG_HOST',
@@ -21,6 +22,8 @@ const configKeys = [
   'CONVEX_ACCESS_TOKEN',
 ] as const
 
+const rehearsalEmailKeys = ['AFFECT_REHEARSAL_EMAIL_FROM', 'AFFECT_REHEARSAL_EMAIL_TOKEN'] as const
+
 const config = () => {
   const path = '.env.alchemy.local'
 
@@ -29,11 +32,8 @@ const config = () => {
       ? {}
       : parseEnv(readFileSync(path, 'utf-8'))
 
-  return Record.fromEntries(
-    Array.map((key: (typeof configKeys)[number]) => [key, file[key] ?? env[key]] as const)(
-      configKeys,
-    ),
-  )
+  return (keys: readonly string[]) =>
+    Record.fromEntries(Array.map((key: string) => [key, file[key] ?? env[key]] as const)(keys))
 }
 
 const gitHubAuth = ['-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential']
@@ -85,6 +85,43 @@ const githubIdentity = (owner: string) => {
   return String.trim(token.stdout)
 }
 
+const checkRehearsal = (target: ReturnType<typeof alchemyTarget>, revision: string) => {
+  const pullRequest = gh([
+    'api',
+    '--hostname',
+    'github.com',
+    `repos/${target.repository}/pulls/${String.slice(3)(target.stage)}`,
+    '--jq',
+    '[.state, .head.sha, (.head.repo.full_name | ascii_downcase), (.base.repo.full_name | ascii_downcase)] | @tsv',
+  ])
+
+  const repository = String.toLowerCase(target.repository)
+
+  if (
+    pullRequest.status !== 0 ||
+    String.trim(pullRequest.stdout) !== `open\t${revision}\t${repository}\t${repository}`
+  ) {
+    throw new Error(
+      'A rehearsal requires the exact head of an open pull request from the same repository.',
+    )
+  }
+
+  const check = gh([
+    'api',
+    '--hostname',
+    'github.com',
+    `repos/${target.repository}/actions/workflows/check.yml/runs?head_sha=${revision}&event=push&per_page=1`,
+    '--jq',
+    '.workflow_runs[0] | [.head_sha, .event, .status, .conclusion] | @tsv',
+  ])
+
+  if (check.status !== 0 || String.trim(check.stdout) !== `${revision}\tpush\tcompleted\tsuccess`) {
+    throw new Error(
+      'A rehearsal requires a successful GitHub Actions check.yml push run for the exact head.',
+    )
+  }
+}
+
 const checkRepository = (target: ReturnType<typeof alchemyTarget>, revision: string) => {
   const repositoryUrl = `https://github.com/${target.repository}.git`
 
@@ -106,6 +143,12 @@ const checkRepository = (target: ReturnType<typeof alchemyTarget>, revision: str
 
   if (!target.production && !sameRepository) {
     throw new Error('Deploy previews from their own GitHub checkout.')
+  }
+
+  if (target.rehearsal) {
+    checkRehearsal(target, revision)
+
+    return { repositoryUrl, seedRepository: false, hasOrigin: true }
   }
 
   const gitHubApi = spawnSync(
@@ -179,11 +222,30 @@ const main = () => {
     throw new Error('Usage: bun run infra:deploy <project-slug> [prod|pr-123]')
   }
 
-  const settings = config()
+  const settingsFor = config()
+  const settings = settingsFor(configKeys)
   const target = alchemyTarget({ project, stage, env: settings })
+  const rehearsalEmail: NodeJS.ProcessEnv = target.rehearsal ? settingsFor(rehearsalEmailKeys) : {}
+
+  if (target.rehearsal) {
+    if (!isAlchemyEmailAddress(rehearsalEmail['AFFECT_REHEARSAL_EMAIL_FROM'])) {
+      throw new Error('AFFECT_REHEARSAL_EMAIL_FROM must contain a full sender email address.')
+    }
+
+    if (String.trim(rehearsalEmail['AFFECT_REHEARSAL_EMAIL_TOKEN'] ?? '') === '') {
+      throw new Error('AFFECT_REHEARSAL_EMAIL_TOKEN is required for a rehearsal.')
+    }
+
+    alchemyPreviewEmails(settings['AFFECT_PREVIEW_EMAILS'])
+  }
+
   const githubToken = githubIdentity(target.owner)
 
-  if (git(['status', '--porcelain'], true) !== '') {
+  const statusArgs = target.rehearsal
+    ? ['status', '--porcelain', '--untracked-files=all']
+    : ['status', '--porcelain']
+
+  if (git(statusArgs, true) !== '') {
     throw new Error('Deploy from a clean checkout so the deployed code matches a commit.')
   }
 
@@ -214,7 +276,7 @@ const main = () => {
         HOME: env['HOME'],
         USER: env['USER'],
         TMPDIR: env['TMPDIR'],
-        GITHUB_TOKEN: githubToken,
+        ...(target.rehearsal ? rehearsalEmail : { GITHUB_TOKEN: githubToken }),
         AFFECT_PROJECT_NAME: project,
         AFFECT_ALCHEMY_STAGE: stage,
       },
