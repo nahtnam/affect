@@ -2,7 +2,13 @@
   "$schema": "https://unpkg.com/knip@6/schema-jsonc.json",
   // Bash setup and Mise activation invoke this native helper outside the TS import graph.
   "workspaces": {
-    ".": { "entry": ["scripts/validate-development-setup.ts", "alchemy.run.ts"] },
+    ".": {
+      "entry": [
+        "scripts/validate-development-setup.ts",
+        "scripts/alchemy-ci-apply.ts",
+        "alchemy.run.ts",
+      ],
+    },
     "apps/web": { "entry": ["src/server-worker.ts"] },
   },
   // The local launcher uses the system process table to verify its detached Convex CLI.

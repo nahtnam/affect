@@ -43,6 +43,7 @@ export default defineConfig({
       files: [
         'scripts/alchemy-deploy.ts',
         'scripts/alchemy-lock.ts',
+        'tests/alchemy-ci-apply.test.ts',
         'tests/alchemy-launcher.test.ts',
       ],
       rules: {
@@ -57,8 +58,8 @@ export default defineConfig({
       },
     },
     {
-      // This provider subprocess adapter owns the short-lived Alchemy auth layer.
-      files: ['scripts/alchemy-plan-credential.ts'],
+      // These provider subprocess entry points own their short-lived Alchemy layers.
+      files: ['scripts/alchemy-ci-apply.ts', 'scripts/alchemy-plan-credential.ts'],
       rules: {
         'effecttsgo/strict-effect-provide': 'off',
       },

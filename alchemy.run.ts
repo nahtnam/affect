@@ -5,6 +5,7 @@ import * as GitHub from '@alchemy.run/github'
 import * as Convex from '@samebase/alchemy-convex'
 import * as Alchemy from 'alchemy'
 import { map as mapOutput } from 'alchemy/Output'
+import { State, makeHttpStateStore } from 'alchemy/State'
 import { FetchHttpClient, HttpClient, HttpClientRequest } from 'effect/http'
 import { Array as Arr, Effect, Layer, Option, Redacted, Schema, String } from 'effect'
 
@@ -289,6 +290,48 @@ const stackIdentity = () => {
 }
 
 const identity = stackIdentity()
+const previewStateToken = env['AFFECT_PREVIEW_STATE_TOKEN']
+
+const state = (() => {
+  if (previewStateToken === undefined) {
+    return Cloudflare.state(identity.state)
+  }
+
+  if (
+    env['CI'] !== 'true' ||
+    target.production ||
+    target.rehearsal ||
+    target.routing.kind !== 'workers.dev' ||
+    target.previewAccess.kind === 'public' ||
+    String.trim(previewStateToken) === ''
+  ) {
+    throw new Error(
+      'An explicit state token is only supported for private workers.dev CI previews.',
+    )
+  }
+
+  // Use the existing preview state API directly. Discovering its bearer on a
+  // fresh runner can otherwise upload an edge-preview Worker to recover it.
+  return Layer.effect(
+    State,
+    makeHttpStateStore({
+      url: `https://affect-preview-state.${target.routing.subdomain}.workers.dev`,
+      authToken: previewStateToken,
+      id: 'cloudflare-http',
+    }).pipe(
+      // Alchemy beta.87 Cloudflare state API. CI cannot upgrade the store.
+      Effect.tap((store) =>
+        Effect.andThen(store.getVersion(), (version) =>
+          version === 8
+            ? Effect.void
+            : Effect.die(new Error('The preview state store version is incompatible.')),
+        ),
+      ),
+      Effect.map(Effect.succeed),
+      Effect.orDie,
+    ),
+  ).pipe(Layer.provide(FetchHttpClient.layer))
+})()
 
 export default Alchemy.Stack(
   identity.name,
@@ -299,7 +342,7 @@ export default Alchemy.Stack(
       Convex.providers(credentials),
       Alchemy.RandomProvider(),
     ).pipe(Layer.provideMerge(FetchHttpClient.layer)),
-    state: Cloudflare.state(identity.state),
+    state,
   },
   Effect.gen(function* stack() {
     const { stage } = yield* Alchemy.Stack

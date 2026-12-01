@@ -24,7 +24,32 @@ const accountId = String.repeat(32)('b')
 const zoneId = String.repeat(32)('c')
 const instances: string[] = []
 
+const trustedEnv = {
+  GITHUB_ACTIONS: 'true',
+  GITHUB_REF: 'refs/heads/main',
+  GITHUB_REF_PROTECTED: 'true',
+  GITHUB_REPOSITORY: 'test-org/affect',
+}
+
+const previewConfig = {
+  AFFECT_GITHUB_OWNER: 'test-org',
+  AFFECT_CONVEX_TEAM_ID: '123',
+  AFFECT_WORKERS_SUBDOMAIN: 'test-account',
+  AFFECT_PREVIEW_ACCESS: 'email',
+  AFFECT_PREVIEW_EMAILS: 'reviewer@example.test',
+  AFFECT_PREVIEW_EMAIL_FROM: 'ci@example.test',
+  AFFECT_PREVIEW_EMAIL_TOKEN: 'fixture-ci-mail-token',
+  AFFECT_PREVIEW_STATE_TOKEN: 'fixture-preview-state-token',
+  CLOUDFLARE_ACCOUNT_ID: accountId,
+  CLOUDFLARE_API_TOKEN: 'fixture-ci-cloudflare-token',
+  CONVEX_ACCESS_TOKEN: 'fixture-ci-team-token',
+}
+
 const encodeAppName = Schema.encodeSync(Schema.fromJsonString(Schema.String))
+
+const encodePreviewConfig = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.String)),
+)
 
 const readObservedEnv = Schema.decodeSync(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.String)),
@@ -101,6 +126,7 @@ const fixture = ({
 
   if (app !== undefined) {
     for (const relativePath of [
+      'scripts/alchemy-ci.ts',
       'scripts/alchemy-deploy.ts',
       'scripts/alchemy-env.ts',
       'scripts/alchemy-lock.ts',
@@ -148,6 +174,10 @@ if (invocation === 'git') {
   if (args.some((arg) => arg.includes('/check.yml/runs'))) {
     console.log('${revision}\\tpush\\tcompleted\\tsuccess')
   }
+  if (args.some((arg) => arg.includes('/actions/variables?'))) {
+    if (existsSync('fail-lane-check')) process.exit(8)
+    if (existsSync('ci-lane')) console.log('true')
+  }
   if (args.includes('repos/test-org/${slug}')) {
     if (${freshRepository} && !existsSync('repo-provisioned')) {
       console.error('HTTP 404')
@@ -156,12 +186,16 @@ if (invocation === 'git') {
     console.log('true\\tProvisioned by Affect Alchemy')
   }
 } else {
-  if (process.env.VITE_UNDECLARED) process.exit(2)
+  if (process.env.VITE_UNDECLARED || process.env.AFFECT_PREVIEW_DEPLOY_CONFIG) process.exit(2)
   if (args.includes('prod')) {
     if (process.env.GITHUB_TOKEN !== 'fixture-github-token') process.exit(3)
     if (process.env.AFFECT_PREVIEW_EMAIL_TOKEN) process.exit(4)
     appendFileSync('repo-provisioned', '')
-  } else if (process.env.GITHUB_TOKEN) process.exit(3)
+  } else if (process.env.GITHUB_TOKEN || process.env.GH_TOKEN) process.exit(3)
+  if (invocation === 'alchemy-ci-apply.ts' &&
+      (process.env.CI !== 'true' || process.env.AFFECT_PREVIEW_STATE_TOKEN !== 'fixture-preview-state-token')) {
+    process.exit(9)
+  }
   if (args.includes('plan') && (args.includes('--yes') || process.env.CI !== 'true')) process.exit(5)
   if (existsSync('fail-apply')) process.exit(6)
   writeFileSync('alchemy-env.json', JSON.stringify({
@@ -178,7 +212,14 @@ if (invocation === 'git') {
 }
 `
 
-  for (const file of [path.join(bin, 'git'), path.join(bin, 'gh'), path.join(root, 'mock.ts')]) {
+  mkdirSync(path.join(root, 'scripts'), { recursive: true })
+
+  for (const file of [
+    path.join(bin, 'git'),
+    path.join(bin, 'gh'),
+    path.join(root, 'mock.ts'),
+    path.join(root, 'scripts', 'alchemy-ci-apply.ts'),
+  ]) {
     writeFileSync(file, mock, { mode: 0o700 })
   }
 
@@ -252,6 +293,103 @@ describe('Alchemy launcher', () => {
     expect(result.status).toBe(1)
     expect(result.stderr).toContain('Could not resolve an existing Cloudflare bearer credential')
     expect(current.calls()).not.toContain('mock.ts')
+  })
+
+  it('routes an opted-in preview through CI while allowing local plans', () => {
+    const current = fixture()
+    writeFileSync(path.join(current.root, 'ci-lane'), '')
+
+    const blocked = current.run(['pr-12'])
+
+    expect(blocked.status).toBe(1)
+    expect(blocked.stderr).toContain('routes preview applies through trusted GitHub Actions')
+    expect(current.calls()).not.toContain('mock.ts')
+
+    const plan = current.run(['--plan', 'pr-12'])
+
+    expect(plan.status).toBe(0)
+    expect(current.calls()).toContain('mock.ts plan')
+  })
+
+  it('blocks local preview apply if GitHub cannot verify the selected lane', () => {
+    const current = fixture()
+    writeFileSync(path.join(current.root, 'fail-lane-check'), '')
+
+    const result = current.run(['pr-12'])
+
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('Could not verify the preview apply lane')
+    expect(current.calls()).not.toContain('mock.ts')
+  })
+
+  it('runs the reviewed private preview from one CI configuration without forwarding GitHub auth', () => {
+    const current = fixture()
+    writeFileSync(path.join(current.root, 'ci-lane'), '')
+
+    const deployment = current.run(['--ci', 'pr-12', revision], {
+      ...trustedEnv,
+      AFFECT_PREVIEW_DEPLOY_CONFIG: encodePreviewConfig(previewConfig),
+      AFFECT_PREVIEW_EMAIL_FROM: 'ambient@example.test',
+      CONVEX_ACCESS_TOKEN: 'ambient-team-token',
+      GH_TOKEN: 'fixture-job-token',
+      VITE_UNDECLARED: 'ambient-marker',
+    })
+
+    expect(deployment.status).toBe(0)
+    expect(current.calls()).toContain('check.yml/runs')
+    expect(current.calls()).toContain('alchemy-ci-apply.ts')
+    expect(current.calls()).not.toContain('gh auth token')
+    expect(current.observedEnv()).toMatchObject({
+      convexToken: 'fixture-ci-team-token',
+      previewSender: 'ci@example.test',
+      previewToken: 'fixture-ci-mail-token',
+      stage: 'pr-12',
+    })
+  })
+
+  it.each([
+    ['an unprotected ref', { GITHUB_REF_PROTECTED: 'false' }, {}],
+    ['a non-main ref', { GITHUB_REF: 'refs/heads/topic' }, {}],
+    ['a different repo', { GITHUB_REPOSITORY: 'test-org/other' }, {}],
+    ['public access', {}, { AFFECT_PREVIEW_ACCESS: 'public' }],
+    ['a missing state bearer', {}, { AFFECT_PREVIEW_STATE_TOKEN: '' }],
+    ['a custom hostname', {}, { AFFECT_PREVIEW_HOST: 'custom' }],
+    ['an alternate provider profile', {}, { ALCHEMY_PROFILE: 'external' }],
+  ])('rejects %s before running Git or Alchemy', (_label, runner, overrides) => {
+    const current = fixture()
+
+    const result = current.run(['--ci', 'pr-12', revision], {
+      ...trustedEnv,
+      ...runner,
+      AFFECT_PREVIEW_DEPLOY_CONFIG: encodePreviewConfig({ ...previewConfig, ...overrides }),
+    })
+
+    expect(result.status).toBe(1)
+    expect(result.stderr).not.toContain('fixture-ci-cloudflare-token')
+    expect(current.calls()).toBe('')
+  })
+
+  it('refuses a GitHub Actions apply outside the trusted preview entry point', () => {
+    const current = fixture()
+    const result = current.run(['prod'], trustedEnv)
+
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('must use the trusted preview entry point')
+    expect(current.calls()).toBe('')
+  })
+
+  it('refuses a reviewed SHA that differs from the checkout', () => {
+    const current = fixture()
+
+    const result = current.run(['--ci', 'pr-12', String.repeat(40)('b')], {
+      ...trustedEnv,
+      AFFECT_PREVIEW_DEPLOY_CONFIG: encodePreviewConfig(previewConfig),
+    })
+
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('does not match the reviewed preview commit')
+    expect(current.calls()).not.toContain('gh api')
+    expect(current.calls()).not.toContain('alchemy-ci-apply.ts')
   })
 
   it(

@@ -1,0 +1,175 @@
+import { Array, Schema, String } from 'effect'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { env } from 'node:process'
+import { fileURLToPath } from 'node:url'
+import { afterEach, describe, expect, it } from 'vitest'
+
+const engine = fileURLToPath(new URL('../scripts/alchemy-ci-apply.ts', import.meta.url))
+const instances: string[] = []
+
+const decodeSummary = Schema.decodeSync(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Finite)),
+)
+
+const fixture = (transition: 'safe' | 'replace' | 'delete' | 'pending replacement') => {
+  const root = mkdtempSync(path.join(tmpdir(), 'affect-ci-engine-'))
+  instances.push(root)
+
+  symlinkSync(
+    fileURLToPath(new URL('../node_modules', import.meta.url)),
+    path.join(root, 'node_modules'),
+  )
+
+  writeFileSync(
+    path.join(root, 'offline.ts'),
+    `import { appendFileSync } from 'node:fs'
+globalThis.fetch = async () => {
+  appendFileSync('calls', 'network\\n')
+  throw new Error('Network access is unavailable in this fixture.')
+}
+`,
+  )
+
+  writeFileSync(
+    path.join(root, 'alchemy.run.ts'),
+    `import { Resource, Stack } from 'alchemy'
+import { inMemoryState } from 'alchemy/State'
+import { Effect, Layer } from 'effect'
+import { appendFileSync } from 'node:fs'
+
+const record = (call) => appendFileSync('calls', call + '\\n')
+const Fixture = Resource('Affect.Fixture')
+const original = {
+  resourceType: Fixture.Type,
+  namespace: undefined,
+  fqn: 'existing',
+  logicalId: 'existing',
+  instanceId: 'existing-instance',
+  providerVersion: 0,
+  status: 'created',
+  downstream: [],
+  bindings: [],
+  props: { version: 'old' },
+  attr: { version: 'old' },
+}
+
+const transition = process.env.FIXTURE_TRANSITION
+const existing = transition === 'pending replacement' ? {
+  ...original,
+  status: 'replaced',
+  instanceId: 'replacement-instance',
+  deleteFirst: false,
+  old: original,
+} : original
+const providers = Layer.succeed(Fixture.Provider, {
+  list: () => Effect.succeed([]),
+  diff: () => Effect.succeed(transition === 'replace' ? { action: 'replace' } : undefined),
+  reconcile: ({ id, news }) => Effect.sync(() => {
+    record('reconcile ' + id)
+    return news
+  }),
+  delete: ({ id }) => Effect.sync(() => record('delete ' + id)),
+})
+
+export default Stack('preview-fixture', {
+  providers,
+  state: inMemoryState({ 'preview-fixture': { 'pr-12': { existing } } }),
+}, Effect.gen(function* () {
+  record('evaluate stack')
+  yield* Fixture('new', { version: 'new' })
+  if (transition !== 'delete') yield* Fixture('existing', { version: 'new' })
+}))
+`,
+  )
+
+  writeFileSync(
+    path.join(root, 'inspect-plan.ts'),
+    `import * as Alchemist from 'alchemy/Alchemist'
+import { Effect } from 'effect'
+import stack from './alchemy.run.ts'
+
+const plan = await Effect.runPromise(Alchemist.plan({
+  stack,
+  stage: 'pr-12',
+  envFile: '/dev/null',
+  operation: 'deploy',
+}).pipe(Effect.provide(Alchemist.layer()), Effect.scoped))
+
+console.log(JSON.stringify(plan.summary))
+`,
+  )
+
+  const calls = path.join(root, 'calls')
+
+  return {
+    calls: () =>
+      existsSync(calls) ? String.split(String.trim(readFileSync(calls, 'utf-8')), '\n') : [],
+    run: (entry = engine) => {
+      rmSync(calls, { force: true })
+
+      return spawnSync('bun', ['--no-env-file', '--preload', './offline.ts', entry], {
+        cwd: root,
+        env: {
+          HOME: root,
+          PATH: env['PATH'],
+          CI: 'true',
+          AFFECT_ALCHEMY_STAGE: 'pr-12',
+          FIXTURE_TRANSITION: transition,
+        },
+        encoding: 'utf-8',
+        timeout: 10_000,
+      })
+    },
+  }
+}
+
+describe('Alchemy trusted preview apply', () => {
+  afterEach(() => {
+    for (const instance of instances.splice(0)) {
+      rmSync(instance, { force: true, recursive: true })
+    }
+  })
+
+  it('applies a preview plan with a create and an update after evaluating the stack once', () => {
+    const current = fixture('safe')
+    const result = current.run()
+
+    expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toStrictEqual({
+      status: 0,
+      stdout: 'Preview plan: 1 create, 1 update, 0 unchanged.\n',
+      stderr: '',
+    })
+    expect(Array.sort(current.calls(), String.Order)).toStrictEqual([
+      'evaluate stack',
+      'reconcile existing',
+      'reconcile new',
+    ])
+  })
+
+  it.each([
+    ['replace', { replace: 1 }],
+    ['delete', { delete: 1 }],
+    ['pending replacement', { update: 1, replace: 0, delete: 0 }],
+  ] as const)('blocks the entire preview plan for %s', (transition, summary) => {
+    const current = fixture(transition)
+    const inspection = current.run('./inspect-plan.ts')
+
+    expect({ status: inspection.status, stderr: inspection.stderr }).toStrictEqual({
+      status: 0,
+      stderr: '',
+    })
+    expect(decodeSummary(inspection.stdout)).toMatchObject({ create: 1, ...summary })
+
+    const result = current.run()
+
+    expect({ status: result.status, stdout: result.stdout }).toStrictEqual({
+      status: 1,
+      stdout: '',
+    })
+    expect(result.stderr).toContain('Trusted preview apply failed.')
+    expect(current.calls()).toStrictEqual(['evaluate stack'])
+  })
+})

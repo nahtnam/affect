@@ -6,6 +6,7 @@ import { argv, env, execPath, stderr, stdout } from 'node:process'
 import { Array, Effect, Option, Record, String, pipe } from 'effect'
 import { parseEnv } from 'node:util'
 
+import { readTrustedPreview, validateTrustedPreviewSettings } from './alchemy-ci'
 import { alchemyEnvKeys, readAlchemyEnv } from './alchemy-env'
 import { withAlchemyLocks } from './alchemy-lock'
 import { verifyPreviewSource, verifyPushCheck } from './alchemy-source'
@@ -26,6 +27,18 @@ const configKeys = [
   'CLOUDFLARE_API_TOKEN',
   'CONVEX_ACCESS_TOKEN',
 ] as const
+
+const ciKeys = [
+  'AFFECT_GITHUB_OWNER',
+  'AFFECT_CONVEX_TEAM_ID',
+  'AFFECT_WORKERS_SUBDOMAIN',
+  'AFFECT_PREVIEW_ACCESS',
+  'AFFECT_PREVIEW_EMAILS',
+  'AFFECT_PREVIEW_STATE_TOKEN',
+  'CLOUDFLARE_ACCOUNT_ID',
+  'CLOUDFLARE_API_TOKEN',
+  'CONVEX_ACCESS_TOKEN',
+] as const satisfies readonly ((typeof configKeys)[number] | 'AFFECT_PREVIEW_STATE_TOKEN')[]
 
 const readSettings = (filePath: string, label: string, required = false) => {
   try {
@@ -179,39 +192,72 @@ const checkRepository = (target: ReturnType<typeof alchemyTarget>, revision: str
   }
 }
 
-const deploy = async ({
+const guardPreviewLane = (target: ReturnType<typeof alchemyTarget>) => {
+  if (target.production || target.rehearsal) {
+    return
+  }
+
+  const variable = gh([
+    'api',
+    '--hostname',
+    'github.com',
+    `repos/${target.repository}/actions/variables?per_page=100`,
+    '--paginate',
+    '--jq',
+    '.variables[] | select(.name == "AFFECT_PREVIEW_CI_ENABLED") | .value',
+  ])
+
+  if (variable.status !== 0) {
+    throw new Error(
+      'Could not verify the preview apply lane. Use the trusted CI entry point once enabled.',
+    )
+  }
+
+  const value = String.trim(variable.stdout ?? '')
+
+  if (value !== '' && value !== 'false') {
+    throw new Error('This repository routes preview applies through trusted GitHub Actions.')
+  }
+}
+
+const resolvePlanCredential = async ({
+  target,
+  settings,
+  isCI,
+}: {
+  target: ReturnType<typeof alchemyTarget>
+  settings: NodeJS.ProcessEnv
+  isCI: boolean
+}) => {
+  if (isCI) {
+    throw new Error('Set CLOUDFLARE_API_TOKEN in the trusted CI environment before planning.')
+  }
+
+  const { readPlanCredential } = await import('./alchemy-plan-credential')
+
+  return await Effect.runPromise(
+    readPlanCredential({ accountId: target.accountId, profile: settings['ALCHEMY_PROFILE'] }),
+  )
+}
+
+const runAlchemy = async ({
   target,
   settings,
   appSettings,
   plan,
   isCI,
+  trusted,
+  githubToken,
 }: {
   target: ReturnType<typeof alchemyTarget>
   settings: NodeJS.ProcessEnv
   appSettings: NodeJS.ProcessEnv
   plan: boolean
   isCI: boolean
+  trusted: boolean
+  githubToken: string | undefined
 }) => {
   const { project, stage } = target
-
-  if (git(['status', '--porcelain', '--untracked-files=all'], true) !== '') {
-    throw new Error('Deploy from a clean checkout so the deployed code matches a commit.')
-  }
-
-  const revision = git(['rev-parse', 'HEAD'], true)
-  const githubToken = githubIdentity(target.owner)
-  const { repositoryUrl, seedRepository, hasOrigin } = checkRepository(target, revision)
-
-  const route =
-    target.routing.kind === 'custom'
-      ? `zone ${target.routing.zone} (${target.routing.zoneId})`
-      : `workers.dev subdomain ${target.routing.subdomain}`
-
-  const access = target.production ? '' : ` with ${target.previewAccess.kind} preview access`
-
-  stdout.write(
-    `GitHub ${target.repository}, Cloudflare account ${target.accountId} ${route}, Convex team ${target.teamId} project ${target.project}, stage ${stage}, revision ${revision}. Site ${target.origin}${access}.\n`,
-  )
 
   const childEnv: NodeJS.ProcessEnv = {
     ...settings,
@@ -229,15 +275,7 @@ const deploy = async ({
   }
 
   if (plan && String.trim(childEnv['CLOUDFLARE_API_TOKEN'] ?? '') === '') {
-    if (isCI) {
-      throw new Error('Set CLOUDFLARE_API_TOKEN in the trusted CI environment before planning.')
-    }
-
-    const { readPlanCredential } = await import('./alchemy-plan-credential')
-
-    childEnv['CLOUDFLARE_API_TOKEN'] = await Effect.runPromise(
-      readPlanCredential({ accountId: target.accountId, profile: settings['ALCHEMY_PROFILE'] }),
-    )
+    childEnv['CLOUDFLARE_API_TOKEN'] = await resolvePlanCredential({ target, settings, isCI })
   }
 
   // In CI mode, a plan refuses to bootstrap or upgrade state without --yes.
@@ -245,30 +283,85 @@ const deploy = async ({
     childEnv['CI'] = 'true'
   }
 
-  const result = spawnSync(
-    execPath,
-    [
-      '--no-env-file',
-      'run',
-      'alchemy',
-      plan ? 'plan' : 'deploy',
-      '--stage',
-      stage,
-      ...(plan ? [] : ['--yes']),
-      '--env-file',
-      '/dev/null',
-    ],
-    {
-      env: childEnv,
-      stdio: 'inherit',
-    },
-  )
+  const childArgs = trusted
+    ? ['scripts/alchemy-ci-apply.ts']
+    : [
+        'run',
+        'alchemy',
+        plan ? 'plan' : 'deploy',
+        '--stage',
+        stage,
+        ...(plan ? [] : ['--yes']),
+        '--env-file',
+        '/dev/null',
+      ]
+
+  const result = spawnSync(execPath, ['--no-env-file', ...childArgs], {
+    env: childEnv,
+    stdio: 'inherit',
+  })
 
   if (result.status !== 0) {
     throw new Error(
       'Alchemy did not finish. Inspect its result before retrying with the same stage.',
     )
   }
+}
+
+const deploy = async ({
+  target,
+  settings,
+  appSettings,
+  plan,
+  isCI,
+  expectedRevision,
+}: {
+  target: ReturnType<typeof alchemyTarget>
+  settings: NodeJS.ProcessEnv
+  appSettings: NodeJS.ProcessEnv
+  plan: boolean
+  isCI: boolean
+  expectedRevision: string | undefined
+}) => {
+  const { stage } = target
+
+  if (git(['status', '--porcelain', '--untracked-files=all'], true) !== '') {
+    throw new Error('Deploy from a clean checkout so the deployed code matches a commit.')
+  }
+
+  const revision = git(['rev-parse', 'HEAD'], true)
+
+  if (expectedRevision !== undefined && revision !== expectedRevision) {
+    throw new Error('The checkout does not match the reviewed preview commit.')
+  }
+
+  const githubToken = expectedRevision === undefined ? githubIdentity(target.owner) : undefined
+  const { repositoryUrl, seedRepository, hasOrigin } = checkRepository(target, revision)
+
+  if (!plan && expectedRevision === undefined) {
+    guardPreviewLane(target)
+  }
+
+  const route =
+    target.routing.kind === 'custom'
+      ? `zone ${target.routing.zone} (${target.routing.zoneId})`
+      : `workers.dev subdomain ${target.routing.subdomain}`
+
+  const access = target.production ? '' : ` with ${target.previewAccess.kind} preview access`
+
+  stdout.write(
+    `GitHub ${target.repository}, Cloudflare account ${target.accountId} ${route}, Convex team ${target.teamId} project ${target.project}, stage ${stage}, revision ${revision}. Site ${target.origin}${access}.\n`,
+  )
+
+  await runAlchemy({
+    target,
+    settings,
+    appSettings,
+    plan,
+    isCI,
+    trusted: expectedRevision !== undefined,
+    githubToken,
+  })
 
   if (plan) {
     return
@@ -292,17 +385,14 @@ const deploy = async ({
   stdout.write(`Site: ${target.origin} | Source: https://github.com/${target.repository}\n`)
 }
 
-const main = async () => {
-  const args = argv.slice(2)
-  const plan = args[0] === '--plan'
-  const { project, stage } = alchemyInvocation(plan ? args.slice(1) : args)
+const readLocalDeployment = ({ args, isCI }: { args: string[]; isCI: boolean }) => {
+  const { project, stage } = alchemyInvocation(args)
   const connection = env['AFFECT_CONNECTION'] ?? 'default'
 
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(connection)) {
     throw new Error('AFFECT_CONNECTION must be a lowercase connection name.')
   }
 
-  const isCI = env['CI'] === 'true' || env['GITHUB_ACTIONS'] === 'true'
   const configRoot = path.join(env['XDG_CONFIG_HOME'] ?? path.join(homedir(), '.config'), 'affect')
 
   const connectionSettings = isCI
@@ -339,6 +429,54 @@ const main = async () => {
     ...stageSettings,
   })
 
+  return { target, settings, appSettings }
+}
+
+const readCIPreview = (request: ReturnType<typeof readTrustedPreview>) => {
+  const settings = selectSettings(ciKeys, request.settings)
+
+  const target = alchemyTarget({
+    project: configuredAlchemyProject(),
+    stage: request.stage,
+    env: settings,
+  })
+
+  const appKeys = alchemyEnvKeys(target)
+
+  validateTrustedPreviewSettings({
+    settings: request.settings,
+    allowed: [...ciKeys, ...appKeys],
+  })
+
+  if (
+    String.toLowerCase(target.repository) !== String.toLowerCase(request.repository) ||
+    target.previewAccess?.kind === 'public' ||
+    String.trim(settings['CLOUDFLARE_API_TOKEN'] ?? '') === '' ||
+    String.trim(settings['AFFECT_PREVIEW_STATE_TOKEN'] ?? '') === ''
+  ) {
+    throw new Error(
+      'Trusted CI requires its own repository, protected preview access, and Cloudflare and state tokens.',
+    )
+  }
+
+  return { target, settings, appSettings: selectSettings(appKeys, request.settings) }
+}
+
+const main = async () => {
+  const args = argv.slice(2)
+  const plan = args[0] === '--plan'
+  const trusted = args[0] === '--ci' ? readTrustedPreview({ args: args.slice(1), env }) : undefined
+  const isCI = env['CI'] === 'true' || env['GITHUB_ACTIONS'] === 'true'
+
+  if (env['GITHUB_ACTIONS'] === 'true' && !plan && trusted === undefined) {
+    throw new Error('GitHub Actions applies must use the trusted preview entry point.')
+  }
+
+  const { target, settings, appSettings } =
+    trusted === undefined
+      ? readLocalDeployment({ args: plan ? args.slice(1) : args, isCI })
+      : readCIPreview(trusted)
+
   readAlchemyEnv({ env: appSettings, target })
 
   if (String.trim(settings['CONVEX_ACCESS_TOKEN'] ?? '') === '') {
@@ -348,7 +486,8 @@ const main = async () => {
   await withAlchemyLocks({
     directory: path.join(homedir(), '.config', 'affect', 'deploy-locks'),
     target,
-    run: () => deploy({ target, settings, appSettings, plan, isCI }),
+    run: () =>
+      deploy({ target, settings, appSettings, plan, isCI, expectedRevision: trusted?.revision }),
   })
 }
 
