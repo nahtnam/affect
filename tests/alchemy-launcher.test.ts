@@ -45,6 +45,7 @@ const machineFixture = (connection = 'default') => {
   const connectionSettings = [
     'AFFECT_GITHUB_OWNER=test-org',
     `CLOUDFLARE_ACCOUNT_ID=${accountId}`,
+    'CLOUDFLARE_API_TOKEN=fixture-cloudflare-token',
     'AFFECT_CONVEX_TEAM_ID=123',
     'CONVEX_ACCESS_TOKEN=fixture-team-token',
     'AFFECT_WORKERS_SUBDOMAIN=test-account',
@@ -103,6 +104,7 @@ const fixture = ({
       'scripts/alchemy-deploy.ts',
       'scripts/alchemy-env.ts',
       'scripts/alchemy-lock.ts',
+      'scripts/alchemy-plan-credential.ts',
       'scripts/alchemy-source.ts',
       'scripts/alchemy-target.ts',
       'convex/lib/previewEmailAddress.ts',
@@ -238,6 +240,19 @@ describe('Alchemy launcher', () => {
     })
   })
 
+  it('fails without starting Alchemy if the configured plan connection is unavailable', () => {
+    const current = fixture()
+
+    const result = current.run(['--plan', 'pr-12'], {
+      CLOUDFLARE_API_TOKEN: '',
+      ALCHEMY_PROFILE: 'unavailable-fixture',
+    })
+
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('Could not resolve an existing Cloudflare bearer credential')
+    expect(current.calls()).not.toContain('mock.ts')
+  })
+
   it('bootstraps two configured apps from one named machine connection', () => {
     const machine = machineFixture('shared-team')
 
@@ -358,14 +373,15 @@ describe('Alchemy launcher', () => {
     ).toHaveLength(2)
   })
 
-  it('rejects another process in the same Convex team before any command', () => {
+  it('rejects another process in the same Convex team before any command', async () => {
     const current = fixture()
     const directory = path.join(current.config, 'deploy-locks')
 
-    withAlchemyLocks({
+    await withAlchemyLocks({
       directory,
       target: { accountId: zoneId, teamId: '123' },
-      run: () => {
+      run: async () => {
+        await Promise.resolve()
         const result = current.run(['pr-12'])
         expect(result.status).toBe(1)
         expect(result.stderr).toContain('Another local Alchemy run holds')

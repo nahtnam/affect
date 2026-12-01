@@ -2,15 +2,15 @@ import { Array } from 'effect'
 import { mkdirSync, rmdirSync } from 'node:fs'
 import path from 'node:path'
 
-export const withAlchemyLocks = <A>({
+export const withAlchemyLocks = async <A>({
   directory,
   target,
   run,
 }: {
   directory: string
   target: { accountId: string; teamId: string }
-  run: () => A
-}): A => {
+  run: () => Promise<A> | A
+}): Promise<A> => {
   mkdirSync(directory, { mode: 0o700, recursive: true })
   const acquired: string[] = []
 
@@ -35,7 +35,7 @@ export const withAlchemyLocks = <A>({
       acquired.push(lock)
     }
 
-    return run()
+    return await run()
   } finally {
     for (const lock of Array.reverse(acquired)) {
       rmdirSync(lock)

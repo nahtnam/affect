@@ -50,6 +50,20 @@ export default defineConfig({
       },
     },
     {
+      // The executable awaits native provider authentication before launching Alchemy.
+      files: ['scripts/alchemy-deploy.ts', 'scripts/alchemy-lock.ts'],
+      rules: {
+        'effecttsgo/async-function': 'off',
+      },
+    },
+    {
+      // This provider subprocess adapter owns the short-lived Alchemy auth layer.
+      files: ['scripts/alchemy-plan-credential.ts'],
+      rules: {
+        'effecttsgo/strict-effect-provide': 'off',
+      },
+    },
+    {
       // The local launcher filters the process environment and polls its child sequentially.
       files: ['scripts/local.ts'],
       rules: {

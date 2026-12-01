@@ -3,11 +3,12 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { argv, env, execPath, stderr, stdout } from 'node:process'
-import { Array, Option, Record, String, pipe } from 'effect'
+import { Array, Effect, Option, Record, String, pipe } from 'effect'
 import { parseEnv } from 'node:util'
 
 import { alchemyEnvKeys, readAlchemyEnv } from './alchemy-env'
 import { withAlchemyLocks } from './alchemy-lock'
+import { readPlanCredential } from './alchemy-plan-credential'
 import { verifyPreviewSource, verifyPushCheck } from './alchemy-source'
 import { alchemyInvocation, alchemyTarget, configuredAlchemyProject } from './alchemy-target'
 
@@ -179,7 +180,7 @@ const checkRepository = (target: ReturnType<typeof alchemyTarget>, revision: str
   }
 }
 
-const deploy = ({
+const deploy = async ({
   target,
   settings,
   appSettings,
@@ -226,6 +227,16 @@ const deploy = ({
 
   if (target.production) {
     childEnv['GITHUB_TOKEN'] = githubToken
+  }
+
+  if (plan && String.trim(childEnv['CLOUDFLARE_API_TOKEN'] ?? '') === '') {
+    if (isCI) {
+      throw new Error('Set CLOUDFLARE_API_TOKEN in the trusted CI environment before planning.')
+    }
+
+    childEnv['CLOUDFLARE_API_TOKEN'] = await Effect.runPromise(
+      readPlanCredential({ accountId: target.accountId, profile: settings['ALCHEMY_PROFILE'] }),
+    )
   }
 
   // In CI mode, a plan refuses to bootstrap or upgrade state without --yes.
@@ -280,7 +291,7 @@ const deploy = ({
   stdout.write(`Site: ${target.origin} | Source: https://github.com/${target.repository}\n`)
 }
 
-const main = () => {
+const main = async () => {
   const args = argv.slice(2)
   const plan = args[0] === '--plan'
   const { project, stage } = alchemyInvocation(plan ? args.slice(1) : args)
@@ -333,17 +344,15 @@ const main = () => {
     throw new Error('Set the Convex team access token in the selected connection.')
   }
 
-  withAlchemyLocks({
+  await withAlchemyLocks({
     directory: path.join(homedir(), '.config', 'affect', 'deploy-locks'),
     target,
-    run: () => {
-      deploy({ target, settings, appSettings, plan, isCI })
-    },
+    run: () => deploy({ target, settings, appSettings, plan, isCI }),
   })
 }
 
 try {
-  main()
+  await main()
 } catch (error) {
   stderr.write(`${error instanceof Error ? error.message : 'Affect deployment failed.'}\n`)
   process.exitCode = 1
