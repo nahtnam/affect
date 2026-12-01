@@ -94,6 +94,8 @@ const submit = async (
     const result = verify
       ? await authClient.signIn.emailOtp({
           email,
+          // This tab is about to load a new document. Only siblings need the session signal.
+          fetchOptions: { disableSignal: true },
           otp: formString(otpValue),
         })
       : await requestCode(email)

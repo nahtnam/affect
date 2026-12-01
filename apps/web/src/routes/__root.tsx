@@ -5,13 +5,13 @@ import {
   Outlet,
   Scripts,
   useMatch,
-  useNavigate,
 } from '@tanstack/react-router'
 import { lazy, Suspense, useEffect } from 'react'
 import type { ReactNode } from 'react'
 
 import { authClient, sessionDeniesAdmin } from '#/auth/client'
 import { Navbar } from '#/auth/navigation'
+import { safeReturnTo } from '#/auth/return-to'
 import { loadInitialNavigation } from '#/auth/viewer'
 import { RouteError } from '#/route-error'
 import ConvexProvider from '#/integrations/convex/provider'
@@ -32,7 +32,6 @@ const DevelopmentDevtools =
 const RootDocument = ({ children }: { children: ReactNode }) => {
   const { convexQueryClient, navigation } = Route.useRouteContext()
   const session = authClient.useSession()
-  const navigate = useNavigate()
 
   const adminRoute = useMatch({
     from: '/_with-admin',
@@ -40,25 +39,26 @@ const RootDocument = ({ children }: { children: ReactNode }) => {
     select: (match) => match.status === 'success',
   })
 
-  const signedOutRoute = useMatch({
-    from: '/_without-user',
+  const signInReturnTo = useMatch({
+    from: '/_without-user/sign-in/',
     shouldThrow: false,
-    select: (match) => match.status === 'success',
+    select: (match) => (match.status === 'success' ? safeReturnTo(match.search) : undefined),
   })
 
   // A nested route can finish hydration after the navbar has received the session.
   const hideAdminContent = adminRoute === true && sessionDeniesAdmin(session)
 
-  const retireSignIn =
-    signedOutRoute === true && !session.isPending && session.error === null && session.data !== null
+  const signedIn = !session.isPending && session.error === null && session.data !== null
+  const returnAfterSignIn = signedIn ? signInReturnTo : undefined
 
-  const hideMain = hideAdminContent || retireSignIn
+  const hideMain = hideAdminContent || returnAfterSignIn !== undefined
 
   useEffect(() => {
-    if (retireSignIn) {
-      void navigate({ replace: true, to: '/app' })
+    if (returnAfterSignIn !== undefined) {
+      // Re-enter through the server so a stale browser session cannot bounce between routes.
+      window.location.replace(returnAfterSignIn)
     }
-  }, [navigate, retireSignIn])
+  }, [returnAfterSignIn])
 
   useEffect(() => {
     const hideBeforeCache = (event: PageTransitionEvent) => {
