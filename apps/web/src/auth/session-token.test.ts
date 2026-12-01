@@ -16,6 +16,17 @@ const lookup = {
 }
 
 describe('server identity lookup', () => {
+  it('skips identity requests when only unrelated cookies are present', async () => {
+    const endpoint = vi.fn<typeof fetch>()
+
+    await expect(
+      Effect.runPromise(
+        readSessionToken({ ...lookup, cookie: 'theme=dark', fetchEndpoint: endpoint }),
+      ),
+    ).resolves.toBeNull()
+    expect(endpoint).not.toHaveBeenCalled()
+  })
+
   it('confirms a token 401 with the native session endpoint', async () => {
     const endpoint = vi
       .fn<typeof fetch>()
