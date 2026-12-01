@@ -8,7 +8,6 @@ import { parseEnv } from 'node:util'
 
 import { alchemyEnvKeys, readAlchemyEnv } from './alchemy-env'
 import { withAlchemyLocks } from './alchemy-lock'
-import { readPlanCredential } from './alchemy-plan-credential'
 import { verifyPreviewSource, verifyPushCheck } from './alchemy-source'
 import { alchemyInvocation, alchemyTarget, configuredAlchemyProject } from './alchemy-target'
 
@@ -233,6 +232,8 @@ const deploy = async ({
     if (isCI) {
       throw new Error('Set CLOUDFLARE_API_TOKEN in the trusted CI environment before planning.')
     }
+
+    const { readPlanCredential } = await import('./alchemy-plan-credential')
 
     childEnv['CLOUDFLARE_API_TOKEN'] = await Effect.runPromise(
       readPlanCredential({ accountId: target.accountId, profile: settings['ALCHEMY_PROFILE'] }),

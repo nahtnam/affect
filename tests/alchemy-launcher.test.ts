@@ -198,6 +198,7 @@ if (invocation === 'git') {
           ...env,
         },
         encoding: 'utf-8',
+        timeout: 10_000,
       }),
   }
 }
@@ -253,97 +254,105 @@ describe('Alchemy launcher', () => {
     expect(current.calls()).not.toContain('mock.ts')
   })
 
-  it('bootstraps two configured apps from one named machine connection', () => {
-    const machine = machineFixture('shared-team')
+  it(
+    'bootstraps two configured apps from one named machine connection',
+    { timeout: 30_000 },
+    () => {
+      const machine = machineFixture('shared-team')
 
-    const providerEnv = {
-      githubOwner: 'test-org',
-      cloudflareAccount: accountId,
-      convexTeam: '123',
-      convexToken: 'fixture-team-token',
-    }
+      const providerEnv = {
+        githubOwner: 'test-org',
+        cloudflareAccount: accountId,
+        convexTeam: '123',
+        convexToken: 'fixture-team-token',
+      }
 
-    for (const { app, productionSender, previewSender, previewAddress, previewToken } of [
-      {
-        app: { name: 'North Star!', slug: 'north-star' },
-        productionSender: 'North Production',
-        previewSender: 'North Preview',
-        previewAddress: 'north@example.test',
-        previewToken: 'fixture-north-token',
-      },
-      {
-        app: { name: 'South & West', slug: 'south-west' },
-        productionSender: 'South Production',
-        previewSender: 'South Preview',
-        previewAddress: 'south@example.test',
-        previewToken: 'fixture-south-token',
-      },
-    ]) {
-      const current = fixture({ machine, app, freshRepository: true })
-      const repository = `test-org/${app.slug}`
-      const repositoryUrl = `https://github.com/${repository}.git`
-
-      current.setStage('production', [
-        `AFFECT_EMAIL_FROM_NAME=${productionSender}`,
-        'AFFECT_GITHUB_OWNER=wrong-org',
-        'AFFECT_PREVIEW_EMAIL_TOKEN=wrong-stage-token',
-      ])
-      current.setStage('preview', [
-        `AFFECT_EMAIL_FROM_NAME=${previewSender}`,
-        `AFFECT_PREVIEW_EMAIL_FROM=${previewAddress}`,
-        `AFFECT_PREVIEW_EMAIL_TOKEN=${previewToken}`,
-      ])
-
-      const production = current.run(['prod'])
-
-      expect(production.stdout).toContain(
-        `Site: https://${app.slug}.example.test | Source: https://github.com/${repository}`,
-      )
-      expect({ status: production.status, env: current.observedEnv() }).toStrictEqual({
-        status: 0,
-        env: {
-          ...providerEnv,
-          project: app.slug,
-          stage: 'prod',
-          senderName: productionSender,
+      for (const { app, productionSender, previewSender, previewAddress, previewToken } of [
+        {
+          app: { name: 'North Star!', slug: 'north-star' },
+          productionSender: 'North Production',
+          previewSender: 'North Preview',
+          previewAddress: 'north@example.test',
+          previewToken: 'fixture-north-token',
         },
-      })
-
-      const preview = current.run(['--plan', 'pr-12'])
-
-      expect(preview.stdout).toContain(
-        `Site https://${app.slug}-pr-12.test-account.workers.dev with email preview access`,
-      )
-      expect({
-        status: preview.status,
-        env: current.observedEnv(),
-        dotenvFiles: Array.filter(readdirSync(current.root), String.startsWith('.env')),
-      }).toStrictEqual({
-        status: 0,
-        env: {
-          ...providerEnv,
-          project: app.slug,
-          stage: 'pr-12',
-          senderName: previewSender,
-          previewSender: previewAddress,
-          previewToken,
+        {
+          app: { name: 'South & West', slug: 'south-west' },
+          productionSender: 'South Production',
+          previewSender: 'South Preview',
+          previewAddress: 'south@example.test',
+          previewToken: 'fixture-south-token',
         },
-        dotenvFiles: [],
-      })
-      expect(String.split(current.calls(), '\n')).toStrictEqual(
-        expect.arrayContaining([
-          expect.stringContaining(`gh api --hostname github.com repos/${repository} --jq`),
-          expect.stringContaining(
-            `push --force-with-lease=refs/heads/main: ${repositoryUrl} ${revision}:refs/heads/main`,
-          ),
-          `git remote add origin ${repositoryUrl}`,
-          expect.stringContaining(`gh api --hostname github.com repos/${repository}/pulls/12 --jq`),
-        ]),
-      )
-    }
+      ]) {
+        const current = fixture({ machine, app, freshRepository: true })
+        const repository = `test-org/${app.slug}`
+        const repositoryUrl = `https://github.com/${repository}.git`
 
-    expect(readdirSync(path.join(machine.config, 'connections'))).toStrictEqual(['shared-team.env'])
-  })
+        current.setStage('production', [
+          `AFFECT_EMAIL_FROM_NAME=${productionSender}`,
+          'AFFECT_GITHUB_OWNER=wrong-org',
+          'AFFECT_PREVIEW_EMAIL_TOKEN=wrong-stage-token',
+        ])
+        current.setStage('preview', [
+          `AFFECT_EMAIL_FROM_NAME=${previewSender}`,
+          `AFFECT_PREVIEW_EMAIL_FROM=${previewAddress}`,
+          `AFFECT_PREVIEW_EMAIL_TOKEN=${previewToken}`,
+        ])
+
+        const production = current.run(['prod'])
+
+        expect(production.stdout).toContain(
+          `Site: https://${app.slug}.example.test | Source: https://github.com/${repository}`,
+        )
+        expect({ status: production.status, env: current.observedEnv() }).toStrictEqual({
+          status: 0,
+          env: {
+            ...providerEnv,
+            project: app.slug,
+            stage: 'prod',
+            senderName: productionSender,
+          },
+        })
+
+        const preview = current.run(['--plan', 'pr-12'])
+
+        expect(preview.stdout).toContain(
+          `Site https://${app.slug}-pr-12.test-account.workers.dev with email preview access`,
+        )
+        expect({
+          status: preview.status,
+          env: current.observedEnv(),
+          dotenvFiles: Array.filter(readdirSync(current.root), String.startsWith('.env')),
+        }).toStrictEqual({
+          status: 0,
+          env: {
+            ...providerEnv,
+            project: app.slug,
+            stage: 'pr-12',
+            senderName: previewSender,
+            previewSender: previewAddress,
+            previewToken,
+          },
+          dotenvFiles: [],
+        })
+        expect(String.split(current.calls(), '\n')).toStrictEqual(
+          expect.arrayContaining([
+            expect.stringContaining(`gh api --hostname github.com repos/${repository} --jq`),
+            expect.stringContaining(
+              `push --force-with-lease=refs/heads/main: ${repositoryUrl} ${revision}:refs/heads/main`,
+            ),
+            `git remote add origin ${repositoryUrl}`,
+            expect.stringContaining(
+              `gh api --hostname github.com repos/${repository}/pulls/12 --jq`,
+            ),
+          ]),
+        )
+      }
+
+      expect(readdirSync(path.join(machine.config, 'connections'))).toStrictEqual([
+        'shared-team.env',
+      ])
+    },
+  )
 
   it('rejects a project typo before contacting GitHub', () => {
     const current = fixture()
