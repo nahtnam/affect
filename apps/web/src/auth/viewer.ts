@@ -3,46 +3,90 @@ import { createIsomorphicFn, createServerFn } from '@tanstack/react-start'
 import { setResponseHeaders } from '@tanstack/react-start/server'
 import { createConvexRouteQuery } from 'convex-route-query'
 import { ConvexHttpClient } from 'convex/browser'
+import { DateTime } from 'effect'
 
 import { env } from '#/env'
 import { api } from '@convex/_generated/api'
 
 import type { RouterContext } from '../router'
 import { privateHeaders } from './private-headers'
-import { readViewer } from './server.server'
+import { readDocumentViewer, readViewer } from './server.server'
+
+export type NavigationIdentity = 'anonymous' | 'member' | 'admin' | 'unavailable'
 
 export const viewerQuery = createConvexRouteQuery(api.auth.currentUser)
-const viewerQueryKey = viewerQuery.options().queryKey
 
-export const fetchViewer = createServerFn({ method: 'GET' }).handler(() => {
+export const fetchViewer = createServerFn({ method: 'GET' }).handler(async () => {
   setResponseHeaders(new Headers(privateHeaders))
 
-  return readViewer(new ConvexHttpClient(env.VITE_CONVEX_URL, { logger: false }))
+  const viewer = await readViewer(new ConvexHttpClient(env.VITE_CONVEX_URL, { logger: false }))
+
+  return viewer === null ? null : { id: viewer.id, isAdmin: viewer.isAdmin }
 })
 
-export const routeViewer = createIsomorphicFn()
-  .server(
-    async ({ convexQueryClient, privateViewer, queryClient }: RouterContext, _href: string) => {
-      setResponseHeaders(new Headers(privateHeaders))
+export const loadInitialNavigation = createIsomorphicFn().server(async (context: RouterContext) => {
+  try {
+    const viewer = await readDocumentViewer(context)
 
-      const client = convexQueryClient.serverHttpClient
+    if (viewer === null) {
+      context.navigation.initial = 'anonymous'
+    } else {
+      context.navigation.initial = viewer.isAdmin ? 'admin' : 'member'
+    }
+  } catch {
+    // Public content stays available. A protected route guard observes the same failure.
+    context.navigation.initial = 'unavailable'
+  }
+})
 
-      if (client === undefined) {
-        throw new Error('Could not verify your session. Please try again.')
-      }
+export const liveRouteViewer = ({
+  privateViewer,
+  convexQueryClient,
+  queryClient,
+}: RouterContext) => {
+  const { live } = privateViewer
 
-      const viewer = await readViewer(client)
+  if (live === null || live === 'unavailable') {
+    return live
+  }
 
-      if (viewer !== null) {
-        privateViewer.id = viewer.id
-        queryClient.setQueryData(viewerQueryKey, viewer)
-      }
+  const transport = convexQueryClient.convexClient.connectionState()
 
-      return viewer
-    },
+  const viewer = queryClient.getQueryState<Awaited<ReturnType<typeof readViewer>>>(
+    viewerQuery.options().queryKey,
   )
-  .client(async ({ privateViewer, queryClient }: RouterContext, href: string) => {
-    const viewer = await fetchViewer()
+
+  if (
+    transport.isWebSocketConnected &&
+    transport.connectionCount === live.connectionCount &&
+    live.expiresAt > DateTime.nowUnsafe().epochMilliseconds &&
+    viewer?.status === 'success' &&
+    viewer.fetchStatus === 'idle' &&
+    !viewer.isInvalidated &&
+    viewer.data?.id === live.id
+  ) {
+    return { id: viewer.data.id, isAdmin: viewer.data.isAdmin }
+  }
+
+  return 'unavailable'
+}
+
+export const routeViewer = createIsomorphicFn()
+  .server(async (context: RouterContext, _href: string) => {
+    setResponseHeaders(new Headers(privateHeaders))
+
+    const viewer = await readDocumentViewer(context)
+
+    if (viewer !== null) {
+      context.privateViewer.id = viewer.id
+    }
+
+    return viewer
+  })
+  .client(async (context: RouterContext, href: string) => {
+    const { privateViewer } = context
+    const live = liveRouteViewer(context)
+    const viewer = live === 'unavailable' ? await fetchViewer() : live
 
     // A live viewer update can arrive before the other private query results.
     if (privateViewer.id !== null && privateViewer.id !== viewer?.id) {
@@ -51,7 +95,6 @@ export const routeViewer = createIsomorphicFn()
 
     if (viewer !== null) {
       privateViewer.id = viewer.id
-      queryClient.setQueryData(viewerQueryKey, viewer)
     }
 
     return viewer

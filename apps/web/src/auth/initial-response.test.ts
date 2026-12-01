@@ -11,6 +11,8 @@ const appRoot = fileURLToPath(new URL('../..', import.meta.url))
 
 type Viewer = { email: string; id: string; isAdmin: boolean }
 
+type Probe = 'token' | 'session' | 'viewer' | 'admin'
+
 type FixtureReply =
   | { token: string }
   | { code: string }
@@ -42,11 +44,21 @@ const listen = async (server: ReturnType<typeof createServer>) => {
 }
 
 const startBackendFixture = () => {
-  let probes = 0
+  const probes = new Map<string, Probe[]>()
+
+  const recordProbe = (actor: string, probe: Probe) => {
+    probes.set(actor, [...(probes.get(actor) ?? []), probe])
+  }
 
   const server = createServer((request, response) => {
     const url = new URL(request.url ?? '/', `http://${host}`)
-    const actor = EffectString.replace('fixture=', '')(request.headers.cookie ?? '')
+
+    const actor = EffectString.replace(
+      'better-auth.session_token=',
+      '',
+    )(request.headers.cookie ?? '')
+
+    const [account] = EffectString.split(':')(actor)
 
     const send = (status: number, value: FixtureReply) => {
       response.writeHead(status, { 'Content-Type': 'application/json' })
@@ -55,9 +67,9 @@ const startBackendFixture = () => {
     }
 
     if (url.pathname === '/api/auth/convex/token') {
-      probes += 1
+      recordProbe(actor, 'token')
 
-      if (accounts.has(actor)) {
+      if (accounts.has(account)) {
         send(200, { token: `fixture-not-a-jwt-${actor}` })
 
         return
@@ -69,9 +81,9 @@ const startBackendFixture = () => {
     }
 
     if (url.pathname === '/api/auth/get-session') {
-      probes += 1
+      recordProbe(actor, 'session')
 
-      if (actor === 'lookup-error') {
+      if (account === 'lookup-error') {
         send(500, { message: 'private-fixture-error' })
 
         return
@@ -89,14 +101,19 @@ const startBackendFixture = () => {
     }
 
     if (url.pathname === '/api/query' || url.pathname === '/api/query_at_ts') {
-      const principal = EffectString.replace(
+      const tokenActor = EffectString.replace(
         'Bearer fixture-not-a-jwt-',
         '',
       )(request.headers.authorization ?? '')
 
+      const [principal] = EffectString.split(':')(tokenActor)
+      const isAdminQuery = url.pathname === '/api/query_at_ts'
+
+      recordProbe(tokenActor, isAdminQuery ? 'admin' : 'viewer')
+
       const viewer = accounts.get(principal)
 
-      if (url.pathname === '/api/query_at_ts' && viewer?.isAdmin !== true) {
+      if (isAdminQuery && viewer?.isAdmin !== true) {
         send(560, { errorMessage: 'fixture query unauthorized', status: 'error' })
 
         return
@@ -110,14 +127,14 @@ const startBackendFixture = () => {
     send(404, null)
   })
 
-  return { probes: () => probes, server }
+  return { probes, server }
 }
 
 const readPage = async (origin: string, path: string, actor?: string) => {
   const headers = new Headers({ Accept: 'text/html' })
 
   if (actor !== undefined) {
-    headers.set('Cookie', `fixture=${actor}`)
+    headers.set('Cookie', `better-auth.session_token=${actor}`)
   }
 
   const response = await fetch(origin + path, {
@@ -150,8 +167,50 @@ const expectedRedirect = (location: string) => ({
   status: 307,
 })
 
+const navbar = (page: Awaited<ReturnType<typeof readPage>>) => {
+  const [nav = ''] =
+    /<nav\b[^>]*aria-label="Primary navigation"[^>]*>[\s\S]*?<\/nav>/u.exec(page.body) ?? []
+
+  return {
+    admin: /<a\b[^>]*href="\/admin"[^>]*>Admin<\/a>/u.test(nav),
+    brandHref: /<a\b[^>]*href="(?<href>[^"]+)"[^>]*>Affect<\/a>/u.exec(nav)?.groups?.['href'],
+    pending: EffectString.includes('Loading navigation')(nav),
+    signIn: /<a\b[^>]*href="\/sign-in"[^>]*>Sign in<\/a>/u.test(nav),
+    signOut: /<button\b[^>]*>Sign out<\/button>/u.test(nav),
+  }
+}
+
+const anonymousNav = {
+  admin: false,
+  brandHref: '/',
+  pending: false,
+  signIn: true,
+  signOut: false,
+}
+
+const memberNav = { ...anonymousNav, brandHref: '/app', signIn: false, signOut: true }
+const adminNav = { ...memberNav, admin: true }
+const unknownNav = { ...anonymousNav, signIn: false }
+
+const assertPublicHtml = (page: Awaited<ReturnType<typeof readPage>>, actor?: string) => {
+  expect(page.status).toBe(200)
+  expect(page.cache).toBe('private, no-store')
+  expect(page.body).toMatch(/<h1\b[^>]*>Affect<\/h1>/u)
+  expect(page.body).not.toMatch(/fixture-not-a-jwt-|private-fixture-error|fixture-timestamp/u)
+
+  for (const { id, email } of accounts.values()) {
+    expect(page.body).not.toContain(id)
+    expect(page.body).not.toContain(email)
+  }
+
+  if (actor !== undefined) {
+    expect(page.body).not.toContain(actor)
+  }
+}
+
 const adminResult = (page: Awaited<ReturnType<typeof readPage>>, own: string, other: string) => ({
   cache: page.cache,
+  nav: navbar(page),
   ownEmailInHtml: new RegExp(`<p[^>]*>${own}-ssr@example\\.test</p>`, 'u').test(page.body),
   otherEmailPresent: EffectString.includes(`${other}-ssr@example.test`)(page.body),
   tokenPresent: EffectString.includes('fixture-not-a-jwt-')(page.body),
@@ -160,6 +219,7 @@ const adminResult = (page: Awaited<ReturnType<typeof readPage>>, own: string, ot
 
 const expectedAdmin = {
   cache: 'private, no-store',
+  nav: adminNav,
   otherEmailPresent: false,
   ownEmailInHtml: true,
   status: 200,
@@ -201,7 +261,7 @@ describe('Start initial response', () => {
         .poll(
           async () => {
             try {
-              const page = await readPage(origin, '/', 'alpha')
+              const page = await readPage(origin, '/')
 
               return page.status
             } catch {
@@ -211,32 +271,65 @@ describe('Start initial response', () => {
           { timeout: 12_000 },
         )
         .toBe(200)
-      expect(fixture.probes()).toBe(0)
 
-      const [signedOut, signedIn, denied, revoked, failed, alpha, beta, canonical, confirmed] =
+      const [anonymousHome, memberHome, adminHome, failedHome] = await Promise.all([
+        readPage(origin, '/'),
+        readPage(origin, '/', 'member:home'),
+        readPage(origin, '/', 'alpha:home'),
+        readPage(origin, '/', 'lookup-error:home'),
+      ])
+
+      assertPublicHtml(anonymousHome)
+      assertPublicHtml(memberHome, 'member:home')
+      assertPublicHtml(adminHome, 'alpha:home')
+      assertPublicHtml(failedHome, 'lookup-error:home')
+      expect({
+        admin: navbar(adminHome),
+        anonymous: navbar(anonymousHome),
+        failed: navbar(failedHome),
+        member: navbar(memberHome),
+      }).toStrictEqual({
+        admin: adminNav,
+        anonymous: anonymousNav,
+        failed: unknownNav,
+        member: memberNav,
+      })
+
+      const [signedOut, signedIn, denied, revoked, failed, alpha, beta, canonical, confirmed, app] =
         await Promise.all([
           readPage(origin, '/app?source=fixture'),
-          readPage(origin, '/sign-in', 'alpha'),
-          readPage(origin, '/admin', 'member'),
-          readPage(origin, '/admin', 'revoked'),
-          readPage(origin, '/sign-in', 'lookup-error'),
-          readPage(origin, '/admin', 'alpha'),
-          readPage(origin, '/admin', 'beta'),
+          readPage(origin, '/sign-in', 'alpha:sign-in'),
+          readPage(origin, '/admin', 'member:denied'),
+          readPage(origin, '/admin', 'revoked:admin'),
+          readPage(origin, '/sign-in', 'lookup-error:sign-in'),
+          readPage(origin, '/admin', 'alpha:admin'),
+          readPage(origin, '/admin', 'beta:admin'),
           readPage(origin, '/sign-in?returnTo=//evil.example'),
-          readPage(origin, '/sign-in', 'revoked'),
+          readPage(origin, '/sign-in', 'revoked:sign-in'),
+          readPage(origin, '/app', 'member:app'),
         ])
 
       expect({
         alpha: adminResult(alpha, 'alpha', 'beta'),
+        app: {
+          cache: app.cache,
+          content: /<h1\b[^>]*>Your account<\/h1>/u.test(app.body),
+          nav: navbar(app),
+          status: app.status,
+        },
         beta: adminResult(beta, 'beta', 'alpha'),
         canonical: redirectResult(canonical),
         confirmed: {
-          status: confirmed.status,
+          cache: confirmed.cache,
           form: /<input[^>]+name="email"/u.test(confirmed.body),
+          nav: navbar(confirmed),
+          status: confirmed.status,
         },
         denied: redirectResult(denied),
         failed: {
           cache: failed.cache,
+          error: />Something went wrong!?<\//u.test(failed.body),
+          nav: navbar(failed),
           restrictedContent: /Sign in to your account|private-fixture-error/u.test(failed.body),
           status: failed.status,
         },
@@ -245,15 +338,38 @@ describe('Start initial response', () => {
         signedOut: redirectResult(signedOut),
       }).toStrictEqual({
         alpha: expectedAdmin,
+        app: { cache: 'private, no-store', content: true, nav: memberNav, status: 200 },
         beta: expectedAdmin,
         canonical: expectedRedirect('/sign-in?returnTo=%2Fapp'),
-        confirmed: { status: 200, form: true },
+        confirmed: { cache: 'private, no-store', form: true, nav: anonymousNav, status: 200 },
         denied: expectedRedirect('/app'),
-        failed: { cache: 'private, no-store', restrictedContent: false, status: 500 },
+        failed: {
+          cache: 'private, no-store',
+          error: true,
+          nav: unknownNav,
+          restrictedContent: false,
+          status: 500,
+        },
         revoked: expectedRedirect('/sign-in?returnTo=%2Fadmin'),
         signedIn: expectedRedirect('/app'),
         signedOut: expectedRedirect('/sign-in?returnTo=%2Fapp%3Fsource%3Dfixture'),
       })
+
+      expect(fixture.probes).toStrictEqual(
+        new Map<string, Probe[]>([
+          ['alpha:admin', ['token', 'viewer', 'admin']],
+          ['alpha:home', ['token', 'viewer']],
+          ['alpha:sign-in', ['token', 'viewer']],
+          ['beta:admin', ['token', 'viewer', 'admin']],
+          ['lookup-error:home', ['token', 'session']],
+          ['lookup-error:sign-in', ['token', 'session']],
+          ['member:app', ['token', 'viewer']],
+          ['member:denied', ['token', 'viewer']],
+          ['member:home', ['token', 'viewer']],
+          ['revoked:admin', ['token', 'session']],
+          ['revoked:sign-in', ['token', 'session']],
+        ]),
+      )
     } finally {
       vite.kill('SIGTERM')
       fixture.server.close()

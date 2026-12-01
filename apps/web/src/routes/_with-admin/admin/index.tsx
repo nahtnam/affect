@@ -1,6 +1,7 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { createConvexRouteQuery } from 'convex-route-query'
 
+import { RouteError } from '#/route-error'
 import { api } from '@convex/_generated/api'
 
 const adminViewerQuery = createConvexRouteQuery('adminViewer', api.admin.viewer)
@@ -23,6 +24,7 @@ const Admin = () => {
 
 export const Route = createFileRoute('/_with-admin/admin/')({
   component: Admin,
+  errorComponent: RouteError,
   loader: async (loaderContext) => {
     try {
       const { data, routeData } = await adminViewerQuery.fetchRoute(loaderContext)

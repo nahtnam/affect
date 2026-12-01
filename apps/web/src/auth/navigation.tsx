@@ -1,28 +1,100 @@
 import { Link } from '@tanstack/react-router'
 import { useConvexAuth } from 'convex/react'
+import { String as EffectString } from 'effect'
+import { useState } from 'react'
 
 import { Button } from '#/components/ui/button'
-import { Spinner } from '#/components/ui/spinner'
 
 import { authClient } from './client'
+import { useLiveRouteViewer } from './live-route-viewer'
 import { SignOut } from './sign-out'
 import { viewerQuery } from './viewer'
+import type { fetchViewer, NavigationIdentity } from './viewer'
 
-export const Navbar = () => {
-  const { isAuthenticated, isLoading } = useConvexAuth()
+type Session = ReturnType<typeof authClient.useSession>
+
+const liveNavigation = (
+  session: Session,
+  auth: ReturnType<typeof useConvexAuth>,
+  viewer: { data: Awaited<ReturnType<typeof fetchViewer>> | undefined; isError: boolean },
+): NavigationIdentity | undefined => {
+  if (session.error !== null) {
+    return 'unavailable'
+  }
+
+  if (session.isPending) {
+    return undefined
+  }
+
+  if (session.data === null) {
+    return 'anonymous'
+  }
+
+  if (viewer.isError || (!auth.isLoading && !auth.isAuthenticated)) {
+    return 'unavailable'
+  }
+
+  if (!auth.isAuthenticated || viewer.data === undefined) {
+    return undefined
+  }
+
+  if (viewer.data === null) {
+    return 'anonymous'
+  }
+
+  if (viewer.data.id !== session.data.user.id) {
+    return 'unavailable'
+  }
+
+  return viewer.data.isAdmin ? 'admin' : 'member'
+}
+
+const pendingNavigation = (session: Session, bootstrap: NavigationIdentity | null) => {
+  if (session.data === null) {
+    return bootstrap
+  }
+
+  const roles = EffectString.split(session.data.user.role ?? '', ',')
+
+  return bootstrap === 'admin' && roles.includes('admin') ? 'admin' : 'member'
+}
+
+export const Navbar = ({ initial }: { initial: NavigationIdentity }) => {
+  const auth = useConvexAuth()
   const session = authClient.useSession()
-  const viewer = viewerQuery.useQuery({}, { enabled: isAuthenticated })
-  const user = !viewer.isError && (isLoading || isAuthenticated) ? viewer.data : null
-  const hasViewer = user !== null && user !== undefined
-  const hasSession = session.error === null && session.data !== null
-  const signedOut = !session.isPending && session.error === null && session.data === null
-  const pending = !hasViewer && (isLoading || (isAuthenticated && viewer.isPending))
+  const viewer = viewerQuery.useQuery({}, { enabled: auth.isAuthenticated })
+  const [bootstrap, setBootstrap] = useState<NavigationIdentity | null>(initial)
 
+  useLiveRouteViewer({ session, auth, viewer })
+
+  const live = liveNavigation(session, auth, viewer)
+  const identity = live ?? pendingNavigation(session, bootstrap)
+
+  // A later auth transition must never resurrect the first document's privileges.
+  const pendingIdentity = live === 'anonymous' ? 'anonymous' : null
+
+  if (live !== undefined && bootstrap !== pendingIdentity) {
+    setBootstrap(pendingIdentity)
+  }
+
+  const hasViewer = identity === 'member' || identity === 'admin'
   let accountControl = null
 
-  if (hasViewer || hasSession) {
+  if (hasViewer) {
     accountControl = <SignOut />
-  } else if (signedOut && !pending) {
+  } else if (identity === 'unavailable') {
+    accountControl = (
+      <Button
+        onClick={() => {
+          window.location.reload()
+        }}
+        size="sm"
+        variant="outline"
+      >
+        Retry session
+      </Button>
+    )
+  } else if (identity === 'anonymous') {
     accountControl = (
       <Button asChild size="sm">
         <Link preload={false} to="/sign-in">
@@ -45,14 +117,13 @@ export const Navbar = () => {
           Affect
         </Link>
         <div className="flex items-center gap-2">
-          {hasViewer && user.isAdmin ? (
+          {identity === 'admin' ? (
             <Button asChild size="sm" variant="ghost">
               <Link preload={false} to="/admin">
                 Admin
               </Link>
             </Button>
           ) : null}
-          {pending ? <Spinner aria-label="Loading navigation" /> : null}
           {accountControl}
         </div>
       </nav>

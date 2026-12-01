@@ -4,14 +4,13 @@ import {
   HeadContent,
   Outlet,
   Scripts,
-  useRouter,
 } from '@tanstack/react-router'
-import type { ErrorComponentProps } from '@tanstack/react-router'
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, useEffect } from 'react'
 import type { ReactNode } from 'react'
 
 import { Navbar } from '#/auth/navigation'
-import { Button } from '#/components/ui/button'
+import { loadInitialNavigation } from '#/auth/viewer'
+import { RouteError } from '#/route-error'
 import ConvexProvider from '#/integrations/convex/provider'
 import PostHogProvider from '#/integrations/posthog/provider'
 import type { RouterContext } from '#/router'
@@ -27,29 +26,30 @@ const DevelopmentDevtools =
       })
     : null
 
-const RouteError = ({ reset }: ErrorComponentProps) => {
-  const router = useRouter()
-
-  return (
-    <div
-      className="mx-auto flex w-full max-w-5xl flex-1 flex-col items-start gap-4 px-6 py-16"
-      role="alert"
-    >
-      <h1 className="text-xl font-semibold">Something went wrong</h1>
-      <Button
-        onClick={() => {
-          void router.invalidate().then(reset)
-        }}
-        type="button"
-      >
-        Try again
-      </Button>
-    </div>
-  )
-}
-
 const RootDocument = ({ children }: { children: ReactNode }) => {
-  const { convexQueryClient } = Route.useRouteContext()
+  const { convexQueryClient, navigation } = Route.useRouteContext()
+
+  useEffect(() => {
+    const hideBeforeCache = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        document.documentElement.style.visibility = 'hidden'
+      }
+    }
+
+    const recheckAfterRestore = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        window.location.reload()
+      }
+    }
+
+    window.addEventListener('pagehide', hideBeforeCache)
+    window.addEventListener('pageshow', recheckAfterRestore)
+
+    return () => {
+      window.removeEventListener('pagehide', hideBeforeCache)
+      window.removeEventListener('pageshow', recheckAfterRestore)
+    }
+  }, [])
 
   return (
     <html lang="en">
@@ -63,7 +63,7 @@ const RootDocument = ({ children }: { children: ReactNode }) => {
               <a className="sr-only focus:not-sr-only focus:p-3" href="#main-content">
                 Skip to content
               </a>
-              <Navbar />
+              <Navbar initial={navigation.initial} />
               <main className="flex flex-1 flex-col" id="main-content" tabIndex={-1}>
                 {children}
               </main>
@@ -84,6 +84,7 @@ const RootDocument = ({ children }: { children: ReactNode }) => {
 }
 
 export const Route = createRootRouteWithContext<RouterContext>()({
+  beforeLoad: ({ context }) => loadInitialNavigation(context),
   component: Outlet,
   errorComponent: RouteError,
   head: () => ({

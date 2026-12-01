@@ -1,6 +1,6 @@
 import { useLocation, useNavigate } from '@tanstack/react-router'
 import { useConvexAuth } from 'convex/react'
-import { useEffect, useRef } from 'react'
+import { useEffect } from 'react'
 import type { ReactNode } from 'react'
 
 import { Button } from '#/components/ui/button'
@@ -8,6 +8,9 @@ import { Button } from '#/components/ui/button'
 import { authClient } from './client'
 import { safeReturnTo } from './return-to'
 import { fetchViewer, viewerQuery } from './viewer'
+
+const sessionEnded = (session: ReturnType<typeof authClient.useSession>) =>
+  !session.isPending && session.error === null && session.data === null
 
 export const ProtectedContent = ({
   children,
@@ -20,16 +23,17 @@ export const ProtectedContent = ({
 }) => {
   const { isAuthenticated, isLoading } = useConvexAuth()
   const session = authClient.useSession()
-  const viewer = viewerQuery.useQuery()
+  const viewer = viewerQuery.useQuery({}, { enabled: isAuthenticated })
   const location = useLocation()
   const navigate = useNavigate()
-  const region = useRef<HTMLDivElement>(null)
 
   const accountChanged =
     (session.data?.user.id !== undefined && session.data.user.id !== viewerId) ||
     (viewer.data !== null && viewer.data !== undefined && viewer.data.id !== viewerId)
 
-  const signedOut = isAuthenticated && viewer.data === null
+  const signedOut =
+    sessionEnded(session) || (isAuthenticated && viewer.data === null && !viewer.isError)
+
   const transportUnavailable = !isLoading && !isAuthenticated
   const adminDenied = requireAdmin && viewer.data?.isAdmin === false
 
@@ -87,28 +91,6 @@ export const ProtectedContent = ({
     viewerId,
   ])
 
-  useEffect(() => {
-    const hideBeforeCache = (event: PageTransitionEvent) => {
-      if (event.persisted && region.current !== null) {
-        region.current.style.visibility = 'hidden'
-      }
-    }
-
-    const recheckAfterRestore = (event: PageTransitionEvent) => {
-      if (event.persisted) {
-        window.location.reload()
-      }
-    }
-
-    window.addEventListener('pagehide', hideBeforeCache)
-    window.addEventListener('pageshow', recheckAfterRestore)
-
-    return () => {
-      window.removeEventListener('pagehide', hideBeforeCache)
-      window.removeEventListener('pageshow', recheckAfterRestore)
-    }
-  }, [])
-
   if (accountChanged || signedOut || (adminDenied && !transportUnavailable)) {
     return null
   }
@@ -132,9 +114,5 @@ export const ProtectedContent = ({
     )
   }
 
-  return (
-    <div className="flex flex-1 flex-col" ref={region}>
-      {children}
-    </div>
-  )
+  return <div className="flex flex-1 flex-col">{children}</div>
 }
