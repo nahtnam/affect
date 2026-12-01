@@ -342,7 +342,6 @@ export default Alchemy.Stack(
         accountId,
         authSecret,
         email: productionEmail,
-        emailDeliveryDisabled: target.previewAccess?.kind === 'public',
       },
     })
 

@@ -1,7 +1,7 @@
 import type { DeploymentInput } from '@samebase/alchemy-convex'
 import type { Output } from 'alchemy/Output'
 import type { EnvFromDefinition } from 'convex/server'
-import { Redacted, Schema } from 'effect'
+import { Array, Redacted, Schema } from 'effect'
 import type envDefinition from '../convex/envDefinition'
 import type { publicEnv as publicEnvKeys } from '../convex/envDefinition'
 
@@ -64,13 +64,22 @@ const inputs = {
 
 const sharedNames = [inputs.senderName.name, inputs.posthogHost.name, inputs.posthogKey.name]
 
+type EnvTarget = {
+  production: boolean
+  rehearsal: boolean
+  previewRecipients: readonly string[]
+}
+
+const needsPreviewEmail = (target: EnvTarget) =>
+  !target.production && (target.rehearsal || target.previewRecipients.length > 0)
+
 const stageEmailInputs = (target: { rehearsal: boolean }) =>
   target.rehearsal
     ? { sender: inputs.rehearsalSender, token: inputs.rehearsalToken }
     : { sender: inputs.previewSender, token: inputs.previewToken }
 
-export const alchemyEnvKeys = (target: { production: boolean; rehearsal: boolean }) => {
-  if (target.production) {
+export const alchemyEnvKeys = (target: EnvTarget) => {
+  if (!needsPreviewEmail(target)) {
     return sharedNames
   }
 
@@ -97,13 +106,7 @@ const readInput = <T>(
   return value.value
 }
 
-export const readAlchemyEnv = ({
-  env,
-  target,
-}: {
-  env: NodeJS.ProcessEnv
-  target: { production: boolean; rehearsal: boolean }
-}) => {
+export const readAlchemyEnv = ({ env, target }: { env: NodeJS.ProcessEnv; target: EnvTarget }) => {
   if (target.production && target.rehearsal) {
     throw new Error('A rehearsal requires a preview target.')
   }
@@ -129,13 +132,15 @@ export const readAlchemyEnv = ({
 
   const email = stageEmailInputs(target)
 
+  const previewEmail = needsPreviewEmail(target)
+    ? { sender: readInput(env, email.sender), token: readInput(env, email.token) }
+    : { sender: '', token: Redacted.make('') }
+
   return {
     ...common,
     production: false as const,
-    email: {
-      sender: readInput(env, email.sender),
-      token: readInput(env, email.token),
-    },
+    email: previewEmail,
+    recipients: target.previewRecipients,
   }
 }
 
@@ -182,7 +187,6 @@ export const alchemyBindings = <
     accountId: Account
     authSecret: AuthSecret
     email?: { sender: Sender; token: Token } | undefined
-    emailDeliveryDisabled?: boolean
   }
 }) => {
   const email = settings.production ? outputs.email : settings.email
@@ -204,8 +208,13 @@ export const alchemyBindings = <
   } as const
 
   const backendEnv: typeof requiredBackendEnv &
-    Pick<BackendEnv, 'EMAIL_FROM_NAME' | 'POSTHOG_HOST' | 'PREVIEW_EMAIL_DELIVERY_DISABLED'> =
-    requiredBackendEnv satisfies CheckedKeys<typeof requiredBackendEnv, BackendEnv>
+    Pick<
+      BackendEnv,
+      | 'EMAIL_FROM_NAME'
+      | 'POSTHOG_HOST'
+      | 'PREVIEW_EMAIL_DELIVERY_DISABLED'
+      | 'PREVIEW_EMAIL_ALLOWED_RECIPIENTS'
+    > = requiredBackendEnv satisfies CheckedKeys<typeof requiredBackendEnv, BackendEnv>
 
   if (senderName !== undefined) {
     backendEnv.EMAIL_FROM_NAME = senderName
@@ -215,8 +224,14 @@ export const alchemyBindings = <
     backendEnv.POSTHOG_HOST = posthog.host
   }
 
-  if (outputs.emailDeliveryDisabled === true && !settings.production) {
-    backendEnv.PREVIEW_EMAIL_DELIVERY_DISABLED = 'true'
+  if (!settings.production) {
+    const { recipients } = settings
+
+    if (recipients.length === 0) {
+      backendEnv.PREVIEW_EMAIL_DELIVERY_DISABLED = 'true'
+    } else {
+      backendEnv.PREVIEW_EMAIL_ALLOWED_RECIPIENTS = Array.join(recipients, ',')
+    }
   }
 
   // Convex deployment URLs are available after declaring the backend.

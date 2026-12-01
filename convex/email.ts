@@ -6,7 +6,8 @@ import {
   emailEnvironment,
   emailPreviewSender,
   emailSenderName,
-  isEmailDeliveryDisabled,
+  isEmailCaptureDisabled,
+  previewEmailRecipients,
 } from './env'
 
 class EmailDeliveryError extends Schema.TaggedError<
@@ -27,7 +28,7 @@ const emailResponse = Schema.Struct({
 export const previewInboxSecret = () => {
   const secret = deployment.PREVIEW_INBOX_SECRET
 
-  return !isEmailDeliveryDisabled() &&
+  return !isEmailCaptureDisabled() &&
     secret !== undefined &&
     secret.length >= 32 &&
     deployment.PREVIEW_INBOX_CLOUD_URL !== undefined &&
@@ -135,7 +136,9 @@ export const sendVerificationCode = Effect.fnUntraced(function* sendVerification
   otp: string,
   capture?: (message: RenderedEmail) => void,
 ) {
-  if (isEmailDeliveryDisabled()) {
+  const recipients = previewEmailRecipients()
+
+  if (recipients !== undefined && (capture !== undefined || !recipients.includes(email))) {
     return yield* EmailDeliveryError.make({ message: emailDeliveryErrorMessage })
   }
 

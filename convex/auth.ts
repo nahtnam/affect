@@ -3,7 +3,16 @@ import { convex } from '@convex-dev/better-auth/plugins'
 import { requireRunMutationCtx } from '@convex-dev/better-auth/utils'
 import type { GenericCtx } from '@convex-dev/better-auth/utils'
 import { MINUTE, RateLimiter } from '@convex-dev/rate-limiter'
-import { APIError, createAuthMiddleware } from 'better-auth/api'
+import {
+  APIError,
+  changeEmail,
+  createAuthMiddleware,
+  requestPasswordReset,
+  requestPasswordResetCallback,
+  resetPassword,
+  sendVerificationEmail,
+  verifyEmail,
+} from 'better-auth/api'
 import { betterAuth } from 'better-auth/minimal'
 import type { BetterAuthOptions } from 'better-auth/minimal'
 import { admin } from 'better-auth/plugins/admin'
@@ -11,9 +20,9 @@ import { emailOTP } from 'better-auth/plugins/email-otp'
 import type { EmailOTPOptions } from 'better-auth/plugins/email-otp'
 import { ConvexError, v } from 'convex/values'
 import { Cause, Effect, Redacted, String } from 'effect'
-import { contains, findFirst, map } from 'effect/Array'
+import { contains, findFirst, map, some } from 'effect/Array'
 import { FetchHttpClient } from 'effect/http'
-import { isSome, match } from 'effect/Option'
+import { match } from 'effect/Option'
 
 import { appName } from '../app-config'
 import { components } from './_generated/api'
@@ -27,7 +36,8 @@ import {
   sendVerificationCode,
   verificationCodeLifetimeSeconds,
 } from './email'
-import { authEnvironment, isEmailDeliveryDisabled } from './env'
+import { authEnvironment, previewEmailRecipients } from './env'
+import { isPreviewEmailAddress } from './lib/previewEmailAddress'
 import { TracingLive } from './tracing'
 
 export const authComponent = createClient<DataModel, typeof authSchema>(components.betterAuth, {
@@ -36,10 +46,18 @@ export const authComponent = createClient<DataModel, typeof authSchema>(componen
 
 type OtpDelivery = EmailOTPOptions['sendVerificationOTP']
 
-const deliverOtp: OtpDelivery = ({ email, otp }) =>
-  Effect.runPromise(
+const emailDeliveryUnavailable = () =>
+  new APIError('SERVICE_UNAVAILABLE', { message: emailDeliveryErrorMessage })
+
+const deliverOtp: OtpDelivery = ({ email, otp, type }) => {
+  if (type !== 'sign-in' && previewEmailRecipients() !== undefined) {
+    return Promise.reject(emailDeliveryUnavailable())
+  }
+
+  return Effect.runPromise(
     sendVerificationCode(email, otp).pipe(Effect.provide([FetchHttpClient.layer, TracingLive])),
   )
+}
 
 const createOtpPlugin = (sendVerificationOTP: OtpDelivery) =>
   emailOTP({
@@ -49,16 +67,36 @@ const createOtpPlugin = (sendVerificationOTP: OtpDelivery) =>
   })
 
 const emailOTPPlugin = createOtpPlugin(deliverOtp)
+const otpEndpoints = emailOTPPlugin.endpoints
 
 const otpRateLimiter = new RateLimiter(components.rateLimiter, {
   otpSend: { kind: 'fixed window', period: MINUTE, rate: 3 },
 })
 
 const otpRecipientEndpoints = [
-  emailOTPPlugin.endpoints.sendVerificationOTP,
-  emailOTPPlugin.endpoints.requestPasswordResetEmailOTP,
-  emailOTPPlugin.endpoints.forgetPasswordEmailOTP,
+  otpEndpoints.sendVerificationOTP,
+  otpEndpoints.requestPasswordResetEmailOTP,
+  otpEndpoints.forgetPasswordEmailOTP,
 ]
+
+const blockedPreviewEmailEndpoints = [
+  otpEndpoints.requestPasswordResetEmailOTP,
+  otpEndpoints.forgetPasswordEmailOTP,
+  otpEndpoints.resetPasswordEmailOTP,
+  otpEndpoints.checkVerificationOTP,
+  otpEndpoints.verifyEmailOTP,
+  otpEndpoints.requestEmailChangeEmailOTP,
+  otpEndpoints.changeEmailEmailOTP,
+  requestPasswordReset,
+  requestPasswordResetCallback,
+  resetPassword,
+  sendVerificationEmail,
+  verifyEmail,
+  changeEmail,
+]
+
+const isAllowedPreviewRecipient = (recipients: readonly string[], email: string) =>
+  isPreviewEmailAddress(email) && contains(recipients, String.toLowerCase(email))
 
 const enforceOtpRecipientLimit = Effect.fn('Auth.enforceOtpRecipientLimit')(
   (ctx: GenericCtx<DataModel>, email: string) =>
@@ -90,25 +128,45 @@ const authOptions = (ctx: GenericCtx<DataModel>, otpPlugin: typeof emailOTPPlugi
     appName,
     database: authComponent.adapter(ctx),
     hooks: {
-      before: createAuthMiddleware((hookContext) => {
+      before: createAuthMiddleware(({ path, body }) => {
+        // Better Auth catches delivery failures after creating the OTP.
+        const recipients = previewEmailRecipients()
+
+        if (recipients !== undefined) {
+          if (some(blockedPreviewEmailEndpoints, (endpoint) => endpoint.path === path)) {
+            throw emailDeliveryUnavailable()
+          }
+
+          if (path === otpEndpoints.sendVerificationOTP.path) {
+            const parsed = otpEndpoints.sendVerificationOTP.options.body.safeParse(body)
+
+            if (
+              !parsed.success ||
+              parsed.data.type !== 'sign-in' ||
+              !isAllowedPreviewRecipient(recipients, parsed.data.email)
+            ) {
+              throw emailDeliveryUnavailable()
+            }
+          }
+
+          if (path === otpEndpoints.signInEmailOTP.path) {
+            const parsed = otpEndpoints.signInEmailOTP.options.body.safeParse(body)
+
+            if (!parsed.success || !isAllowedPreviewRecipient(recipients, parsed.data.email)) {
+              throw emailDeliveryUnavailable()
+            }
+          }
+        }
+
         const recipientEndpoint = findFirst(
           otpRecipientEndpoints,
-          (candidate) => candidate.path === hookContext.path,
+          (candidate) => candidate.path === path,
         )
-
-        // Better Auth catches delivery failures after creating the OTP.
-        if (
-          isEmailDeliveryDisabled() &&
-          (isSome(recipientEndpoint) ||
-            hookContext.path === emailOTPPlugin.endpoints.requestEmailChangeEmailOTP.path)
-        ) {
-          throw new APIError('SERVICE_UNAVAILABLE', { message: emailDeliveryErrorMessage })
-        }
 
         return match(recipientEndpoint, {
           onNone: () => Promise.resolve(),
           onSome: (endpoint) => {
-            const parsed = endpoint.options.body.safeParse(hookContext.body)
+            const parsed = endpoint.options.body.safeParse(body)
 
             return parsed.success
               ? Effect.runPromise(

@@ -1,6 +1,7 @@
 import { Array, Schema, String, pipe } from 'effect'
 
 import { appName } from '../app-config'
+import { isPreviewEmailAddress } from '../convex/lib/previewEmailAddress'
 
 const slug = Schema.String.check(
   Schema.isPattern(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u),
@@ -43,14 +44,10 @@ export const alchemyInvocation = (args: readonly string[]) => {
   return { project: hasExplicitProject ? first : configuredAlchemyProject(), stage }
 }
 
-const isAlchemyEmailAddress = Schema.is(
-  Schema.String.check(Schema.isPattern(/^[^\s@*,]+@[^\s@*,]+\.[^\s@*,]+$/u)),
-)
-
 export const alchemyPreviewEmails = (input: string | undefined) => {
   const emails = Array.map((email: string) => String.trim(email))(String.split(input ?? '', ','))
 
-  if (!Array.every(isAlchemyEmailAddress)(emails)) {
+  if (!Array.every(isPreviewEmailAddress)(emails)) {
     throw new Error('AFFECT_PREVIEW_EMAILS must contain full email addresses.')
   }
 
@@ -162,9 +159,13 @@ export const alchemyTarget = ({
       )
     }
 
-    if (production || String.toLowerCase(name) === target.project) {
+    if (
+      production ||
+      String.toLowerCase(name) === target.project ||
+      configuredAlchemyProject() === target.project
+    ) {
       throw new Error(
-        'A rehearsal requires a preview stage and a project slug distinct from the source repository name.',
+        'A rehearsal requires a preview stage and a slug distinct from the configured app and source repository.',
       )
     }
   }
@@ -189,11 +190,13 @@ export const alchemyTarget = ({
       origin: `https://${hostname}`,
       mailDomain: `mail.${target.project}.${routing.zone}`,
       previewAccess: undefined,
+      previewRecipients: [],
     }
   }
 
   const worker = `${target.project}-${target.stage}`
   const routing = previewRouting(env)
+  const access = previewAccess(env)
 
   const hostname =
     routing.kind === 'custom'
@@ -208,7 +211,8 @@ export const alchemyTarget = ({
     hostname,
     origin: `https://${hostname}`,
     mailDomain: undefined,
-    previewAccess: previewAccess(env),
+    previewAccess: access,
+    previewRecipients: access.kind === 'public' ? [] : access.emails,
   }
 }
 

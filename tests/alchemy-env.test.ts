@@ -6,9 +6,16 @@ import { Effect, Redacted, Schema } from 'effect'
 import { describe, expect, expectTypeOf, it, vi } from 'vitest'
 import { alchemyBindings, alchemyEnvKeys, readAlchemyEnv } from '../scripts/alchemy-env'
 
-const production = { production: true, rehearsal: false }
-const preview = { production: false, rehearsal: false }
-const rehearsal = { production: false, rehearsal: true }
+const production = { production: true, rehearsal: false, previewRecipients: [] }
+
+const preview = {
+  production: false,
+  rehearsal: false,
+  previewRecipients: ['reviewer@example.test'],
+}
+
+const publicPreview = { ...preview, previewRecipients: [] }
+const rehearsal = { ...publicPreview, rehearsal: true }
 
 const previewEmailEnv = {
   AFFECT_PREVIEW_EMAIL_FROM: 'preview+auth@example.test',
@@ -40,19 +47,31 @@ const urls = {
 }
 
 describe('Alchemy application inputs', () => {
-  it('disables email delivery only in the selected preview', () => {
-    const selected = { ...outputs, emailDeliveryDisabled: true }
+  it('disables email and skips real delivery credentials in ordinary public previews', () => {
+    const settings = readAlchemyEnv({ env: previewEmailEnv, target: publicPreview })
+    const { backendEnv } = alchemyBindings({ settings, outputs })
 
+    if (settings.production) {
+      throw new Error('Expected preview settings.')
+    }
+
+    expect(settings.email.sender).toBe('')
+    expect(Redacted.value(settings.email.token)).toBe('')
+    expect(backendEnv.PREVIEW_EMAIL_DELIVERY_DISABLED).toBe('true')
+    expect(alchemyEnvKeys(publicPreview)).not.toContain('AFFECT_PREVIEW_EMAIL_TOKEN')
+  })
+
+  it('restricts delivery to explicit preview recipients and keeps production unrestricted', () => {
     expect(
       alchemyBindings({
         settings: readAlchemyEnv({ env: previewEmailEnv, target: preview }),
-        outputs: selected,
-      }).backendEnv.PREVIEW_EMAIL_DELIVERY_DISABLED,
-    ).toBe('true')
+        outputs,
+      }).backendEnv.PREVIEW_EMAIL_ALLOWED_RECIPIENTS,
+    ).toBe('reviewer@example.test')
     expect(
       alchemyBindings({
         settings: readAlchemyEnv({ env: {}, target: production }),
-        outputs: selected,
+        outputs,
       }).backendEnv.PREVIEW_EMAIL_DELIVERY_DISABLED,
     ).toBeUndefined()
   })

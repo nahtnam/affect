@@ -1,6 +1,16 @@
-import { Array, Option, String } from 'effect'
+import { Array, Option, Schema, String } from 'effect'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { env as processEnv } from 'node:process'
@@ -14,15 +24,23 @@ const accountId = String.repeat(32)('b')
 const zoneId = String.repeat(32)('c')
 const instances: string[] = []
 
-const fixture = ({ freshRepository = false }: { freshRepository?: boolean } = {}) => {
-  const root = mkdtempSync(path.join(tmpdir(), 'affect-launcher-'))
-  instances.push(root)
-  const bin = path.join(root, 'bin')
-  const config = path.join(root, '.config', 'affect')
-  const calls = path.join(root, 'calls')
-  mkdirSync(bin)
+const encodeAppName = Schema.encodeSync(Schema.fromJsonString(Schema.String))
+
+const readObservedEnv = Schema.decodeSync(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.String)),
+)
+
+const scratchDirectory = () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'affect-launcher-'))
+  instances.push(directory)
+
+  return directory
+}
+
+const machineFixture = (connection = 'default') => {
+  const home = scratchDirectory()
+  const config = path.join(home, '.config', 'affect')
   mkdirSync(path.join(config, 'connections'), { recursive: true })
-  mkdirSync(path.join(config, 'projects', 'affect'), { recursive: true })
 
   const connectionSettings = [
     'AFFECT_GITHUB_OWNER=test-org',
@@ -30,44 +48,105 @@ const fixture = ({ freshRepository = false }: { freshRepository?: boolean } = {}
     'AFFECT_CONVEX_TEAM_ID=123',
     'CONVEX_ACCESS_TOKEN=fixture-team-token',
     'AFFECT_WORKERS_SUBDOMAIN=test-account',
-    'AFFECT_PREVIEW_ACCESS=public',
+    'AFFECT_PREVIEW_ACCESS=email',
+    'AFFECT_PREVIEW_EMAILS=reviewer@example.test',
     'AFFECT_CLOUDFLARE_ZONE=example.test',
     `AFFECT_CLOUDFLARE_ZONE_ID=${zoneId}`,
   ]
 
-  const values =
-    'AFFECT_PREVIEW_EMAIL_FROM=robot@example.test\nAFFECT_PREVIEW_EMAIL_TOKEN=fixture-mail-token\n'
-
   writeFileSync(
-    path.join(config, 'connections', 'default.env'),
+    path.join(config, 'connections', `${connection}.env`),
     Array.join(connectionSettings, '\n'),
     {
       mode: 0o600,
     },
   )
-  writeFileSync(path.join(config, 'projects', 'affect', 'preview.env'), values, { mode: 0o600 })
+
+  return { home, config, connection }
+}
+
+const fixture = ({
+  freshRepository = false,
+  machine = machineFixture(),
+  app,
+}: {
+  freshRepository?: boolean
+  machine?: ReturnType<typeof machineFixture>
+  app?: { name: string; slug: string }
+} = {}) => {
+  const root = scratchDirectory()
+  const bin = path.join(root, 'bin')
+  const { home, config, connection } = machine
+  const calls = path.join(root, 'calls')
+  const observedEnv = path.join(root, 'alchemy-env.json')
+  const slug = app?.slug ?? 'affect'
+  const stageDirectory = path.join(config, 'projects', slug)
+  mkdirSync(bin)
+  mkdirSync(stageDirectory, { recursive: true })
+
+  const setStage = (stage: 'production' | 'preview', values: string[]) => {
+    writeFileSync(path.join(stageDirectory, `${stage}.env`), Array.join(values, '\n'), {
+      mode: 0o600,
+    })
+  }
+
+  setStage('preview', [
+    'AFFECT_PREVIEW_EMAIL_FROM=robot@example.test',
+    'AFFECT_PREVIEW_EMAIL_TOKEN=fixture-mail-token',
+  ])
   writeFileSync(path.join(root, 'package.json'), '{"scripts":{"alchemy":"bun mock.ts"}}')
 
+  let entry = launcher
+
+  if (app !== undefined) {
+    for (const relativePath of [
+      'scripts/alchemy-deploy.ts',
+      'scripts/alchemy-env.ts',
+      'scripts/alchemy-lock.ts',
+      'scripts/alchemy-source.ts',
+      'scripts/alchemy-target.ts',
+      'convex/lib/previewEmailAddress.ts',
+    ]) {
+      const destination = path.join(root, relativePath)
+      mkdirSync(path.dirname(destination), { recursive: true })
+      copyFileSync(new URL(`../${relativePath}`, import.meta.url), destination)
+    }
+
+    symlinkSync(
+      fileURLToPath(new URL('../node_modules', import.meta.url)),
+      path.join(root, 'node_modules'),
+    )
+    writeFileSync(
+      path.join(root, 'app-config.ts'),
+      `export const appName = ${encodeAppName(app.name)}\n`,
+    )
+    entry = path.join(root, 'scripts', 'alchemy-deploy.ts')
+  }
+
   const mock = `#!/usr/bin/env bun
-import { appendFileSync, existsSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename } from 'node:path'
 const invocation = basename(process.argv[1])
 const args = process.argv.slice(2)
 appendFileSync('calls', invocation + ' ' + args.join(' ') + '\\n')
 if (invocation === 'git') {
   if (args[0] === 'rev-parse') console.log('${revision}')
-  if (args[0] === 'config' && !${freshRepository}) console.log('git@github.com:test-org/affect.git')
+  if (args[0] === 'config') {
+    if (existsSync('origin')) console.log(readFileSync('origin', 'utf-8'))
+    else if (!${freshRepository}) console.log('git@github.com:test-org/${slug}.git')
+  }
+  if (args.slice(0, 3).join(' ') === 'remote add origin') writeFileSync('origin', args[3])
   if (args.includes('push') && existsSync('fail-push')) process.exit(7)
 } else if (invocation === 'gh') {
   if (args[0] === 'auth') console.log('fixture-github-token')
   if (args.includes('user')) console.log('test-org')
-  if (args.includes('repos/test-org/affect/pulls/12')) {
-    console.log('open\\t${revision}\\ttest-org/affect\\ttest-org/affect')
+  if (args.includes('repos/test-org/${slug}/pulls/12')) {
+    console.log('open\\t${revision}\\ttest-org/${slug}\\ttest-org/${slug}')
   }
   if (args.some((arg) => arg.includes('/check.yml/runs'))) {
     console.log('${revision}\\tpush\\tcompleted\\tsuccess')
   }
-  if (args.includes('repos/test-org/affect')) {
+  if (args.includes('repos/test-org/${slug}')) {
     if (${freshRepository} && !existsSync('repo-provisioned')) {
       console.error('HTTP 404')
       process.exit(1)
@@ -80,13 +159,20 @@ if (invocation === 'git') {
     if (process.env.GITHUB_TOKEN !== 'fixture-github-token') process.exit(3)
     if (process.env.AFFECT_PREVIEW_EMAIL_TOKEN) process.exit(4)
     appendFileSync('repo-provisioned', '')
-  } else {
-    if (process.env.GITHUB_TOKEN) process.exit(3)
-    if (process.env.AFFECT_PREVIEW_EMAIL_FROM !== 'robot@example.test') process.exit(4)
-    if (process.env.AFFECT_PREVIEW_EMAIL_TOKEN !== 'fixture-mail-token') process.exit(4)
-  }
+  } else if (process.env.GITHUB_TOKEN) process.exit(3)
   if (args.includes('plan') && (args.includes('--yes') || process.env.CI !== 'true')) process.exit(5)
   if (existsSync('fail-apply')) process.exit(6)
+  writeFileSync('alchemy-env.json', JSON.stringify({
+    githubOwner: process.env.AFFECT_GITHUB_OWNER,
+    cloudflareAccount: process.env.CLOUDFLARE_ACCOUNT_ID,
+    convexTeam: process.env.AFFECT_CONVEX_TEAM_ID,
+    convexToken: process.env.CONVEX_ACCESS_TOKEN,
+    project: process.env.AFFECT_PROJECT_NAME,
+    stage: process.env.AFFECT_ALCHEMY_STAGE,
+    senderName: process.env.AFFECT_EMAIL_FROM_NAME,
+    previewSender: process.env.AFFECT_PREVIEW_EMAIL_FROM,
+    previewToken: process.env.AFFECT_PREVIEW_EMAIL_TOKEN,
+  }))
 }
 `
 
@@ -97,11 +183,18 @@ if (invocation === 'git') {
   return {
     root,
     config,
+    setStage,
     calls: () => (existsSync(calls) ? readFileSync(calls, 'utf-8') : ''),
+    observedEnv: () => readObservedEnv(readFileSync(observedEnv, 'utf-8')),
     run: (args: string[], env: NodeJS.ProcessEnv = {}) =>
-      spawnSync('bun', ['--no-env-file', launcher, ...args], {
+      spawnSync('bun', ['--no-env-file', entry, ...args], {
         cwd: root,
-        env: { HOME: root, PATH: `${bin}:${processEnv['PATH']}`, ...env },
+        env: {
+          HOME: home,
+          PATH: `${bin}:${processEnv['PATH']}`,
+          AFFECT_CONNECTION: connection,
+          ...env,
+        },
         encoding: 'utf-8',
       }),
   }
@@ -116,10 +209,7 @@ describe('Alchemy launcher', () => {
 
   it('validates the staged values before running Git or Alchemy', () => {
     const current = fixture()
-    writeFileSync(
-      path.join(current.config, 'projects', 'affect', 'preview.env'),
-      'AFFECT_POSTHOG_KEY=partial-value\n',
-    )
+    current.setStage('preview', ['AFFECT_POSTHOG_KEY=partial-value'])
 
     const result = current.run(['pr-12'])
 
@@ -135,9 +225,109 @@ describe('Alchemy launcher', () => {
 
     expect(result.status).toBe(0)
     expect(result.stdout).toContain('GitHub test-org/affect')
-    expect(current.calls()).toContain('git status --porcelain --untracked-files=all')
-    expect(current.calls()).toContain('mock.ts plan --stage pr-12 --env-file /dev/null')
+    expect(String.split(current.calls(), '\n')).toStrictEqual(
+      expect.arrayContaining([
+        'git status --porcelain --untracked-files=all',
+        'mock.ts plan --stage pr-12 --env-file /dev/null',
+      ]),
+    )
     expect(current.calls()).not.toContain('push ')
+    expect(current.observedEnv()).toMatchObject({
+      previewSender: 'robot@example.test',
+      previewToken: 'fixture-mail-token',
+    })
+  })
+
+  it('bootstraps two configured apps from one named machine connection', () => {
+    const machine = machineFixture('shared-team')
+
+    const providerEnv = {
+      githubOwner: 'test-org',
+      cloudflareAccount: accountId,
+      convexTeam: '123',
+      convexToken: 'fixture-team-token',
+    }
+
+    for (const { app, productionSender, previewSender, previewAddress, previewToken } of [
+      {
+        app: { name: 'North Star!', slug: 'north-star' },
+        productionSender: 'North Production',
+        previewSender: 'North Preview',
+        previewAddress: 'north@example.test',
+        previewToken: 'fixture-north-token',
+      },
+      {
+        app: { name: 'South & West', slug: 'south-west' },
+        productionSender: 'South Production',
+        previewSender: 'South Preview',
+        previewAddress: 'south@example.test',
+        previewToken: 'fixture-south-token',
+      },
+    ]) {
+      const current = fixture({ machine, app, freshRepository: true })
+      const repository = `test-org/${app.slug}`
+      const repositoryUrl = `https://github.com/${repository}.git`
+
+      current.setStage('production', [
+        `AFFECT_EMAIL_FROM_NAME=${productionSender}`,
+        'AFFECT_GITHUB_OWNER=wrong-org',
+        'AFFECT_PREVIEW_EMAIL_TOKEN=wrong-stage-token',
+      ])
+      current.setStage('preview', [
+        `AFFECT_EMAIL_FROM_NAME=${previewSender}`,
+        `AFFECT_PREVIEW_EMAIL_FROM=${previewAddress}`,
+        `AFFECT_PREVIEW_EMAIL_TOKEN=${previewToken}`,
+      ])
+
+      const production = current.run(['prod'])
+
+      expect(production.stdout).toContain(
+        `Site: https://${app.slug}.example.test | Source: https://github.com/${repository}`,
+      )
+      expect({ status: production.status, env: current.observedEnv() }).toStrictEqual({
+        status: 0,
+        env: {
+          ...providerEnv,
+          project: app.slug,
+          stage: 'prod',
+          senderName: productionSender,
+        },
+      })
+
+      const preview = current.run(['--plan', 'pr-12'])
+
+      expect(preview.stdout).toContain(
+        `Site https://${app.slug}-pr-12.test-account.workers.dev with email preview access`,
+      )
+      expect({
+        status: preview.status,
+        env: current.observedEnv(),
+        dotenvFiles: Array.filter(readdirSync(current.root), String.startsWith('.env')),
+      }).toStrictEqual({
+        status: 0,
+        env: {
+          ...providerEnv,
+          project: app.slug,
+          stage: 'pr-12',
+          senderName: previewSender,
+          previewSender: previewAddress,
+          previewToken,
+        },
+        dotenvFiles: [],
+      })
+      expect(String.split(current.calls(), '\n')).toStrictEqual(
+        expect.arrayContaining([
+          expect.stringContaining(`gh api --hostname github.com repos/${repository} --jq`),
+          expect.stringContaining(
+            `push --force-with-lease=refs/heads/main: ${repositoryUrl} ${revision}:refs/heads/main`,
+          ),
+          `git remote add origin ${repositoryUrl}`,
+          expect.stringContaining(`gh api --hostname github.com repos/${repository}/pulls/12 --jq`),
+        ]),
+      )
+    }
+
+    expect(readdirSync(path.join(machine.config, 'connections'))).toStrictEqual(['shared-team.env'])
   })
 
   it('rejects a project typo before contacting GitHub', () => {

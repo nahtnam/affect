@@ -219,6 +219,7 @@ describe('Alchemy deployment target', () => {
   it.each([
     { project: 'my-app-rehearsal', stage: 'prod' },
     { project: 'my-app', stage: 'pr-123' },
+    { project: 'affect', stage: 'pr-123' },
   ])('rejects a rehearsal with $project at $stage', ({ project, stage }) => {
     expect(() =>
       alchemyTarget({
@@ -226,7 +227,7 @@ describe('Alchemy deployment target', () => {
         stage,
         env: { ...settings, AFFECT_REHEARSAL_REPOSITORY: 'example-org/My-App' },
       }),
-    ).toThrow('A rehearsal requires a preview stage and a project slug distinct')
+    ).toThrow('A rehearsal requires a preview stage and a slug distinct')
   })
 
   it.each([
