@@ -5,29 +5,12 @@ import type { ReactNode } from 'react'
 
 import { Button } from '#/components/ui/button'
 
-import { authClient, hasAdminRole } from './client'
+import { authClient, sessionDeniesAdmin } from './client'
 import { safeReturnTo } from './return-to'
 import { fetchViewer, viewerQuery } from './viewer'
 
 const sessionEnded = (session: ReturnType<typeof authClient.useSession>) =>
   !session.isPending && session.error === null && session.data === null
-
-const adminAccessLost = (
-  session: ReturnType<typeof authClient.useSession>,
-  authenticated: boolean,
-  liveAdmin: boolean | undefined,
-) => {
-  if (authenticated && liveAdmin !== undefined) {
-    return !liveAdmin
-  }
-
-  return (
-    !session.isPending &&
-    session.error === null &&
-    session.data !== null &&
-    !hasAdminRole(session.data.user.role)
-  )
-}
 
 export const ProtectedContent = ({
   children,
@@ -54,7 +37,7 @@ export const ProtectedContent = ({
   const transportUnavailable = !isLoading && !isAuthenticated
 
   const adminDenied =
-    requireAdmin && adminAccessLost(session, isAuthenticated, viewer.data?.isAdmin)
+    requireAdmin && (sessionDeniesAdmin(session) || viewer.data?.isAdmin === false)
 
   useEffect(() => {
     let active = true
@@ -72,6 +55,8 @@ export const ProtectedContent = ({
       window.location.replace(location.href)
     } else if (signedOut) {
       redirectToSignIn()
+    } else if (adminDenied) {
+      void navigate({ replace: true, to: '/app' })
     } else if (transportUnavailable) {
       // A failed Convex token exchange does not establish that the cookie is invalid.
       const verify = async () => {
@@ -86,6 +71,8 @@ export const ProtectedContent = ({
             redirectToSignIn()
           } else if (current.id !== viewerId) {
             window.location.replace(location.href)
+          } else if (requireAdmin && !current.isAdmin) {
+            void navigate({ replace: true, to: '/app' })
           }
         } catch {
           // The retry state is already visible.
@@ -93,8 +80,6 @@ export const ProtectedContent = ({
       }
 
       void verify()
-    } else if (adminDenied) {
-      void navigate({ replace: true, to: '/app' })
     }
 
     return () => {
@@ -105,12 +90,13 @@ export const ProtectedContent = ({
     adminDenied,
     location.href,
     navigate,
+    requireAdmin,
     signedOut,
     transportUnavailable,
     viewerId,
   ])
 
-  if (accountChanged || signedOut || (adminDenied && !transportUnavailable)) {
+  if (accountChanged || signedOut || adminDenied) {
     return null
   }
 

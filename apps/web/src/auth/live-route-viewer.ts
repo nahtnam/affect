@@ -6,7 +6,7 @@ import { useLayoutEffect } from 'react'
 
 import type { LiveRouteSession } from '#/router'
 
-import { authClient } from './client'
+import { authClient, hasAdminRole } from './client'
 import type { readViewer } from './server.server'
 
 export const useLiveRouteViewer = ({
@@ -50,6 +50,7 @@ export const useLiveRouteViewer = ({
             connectionCount: transport.connectionCount,
             expiresAt: expiry.value.epochMilliseconds,
             id: viewerId,
+            isAdmin: hasAdminRole(session.data.user.role),
           }
         }
       }

@@ -1,10 +1,10 @@
 import { Link } from '@tanstack/react-router'
 import { useConvexAuth } from 'convex/react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import { Button } from '#/components/ui/button'
 
-import { authClient, hasAdminRole } from './client'
+import { authClient, hasAdminRole, sessionDeniesAdmin } from './client'
 import { useLiveRouteViewer } from './live-route-viewer'
 import { SignOut } from './sign-out'
 import { viewerQuery } from './viewer'
@@ -45,7 +45,7 @@ const liveNavigation = (
     return 'unavailable'
   }
 
-  return viewer.data.isAdmin ? 'admin' : 'member'
+  return viewer.data.isAdmin && !sessionDeniesAdmin(session) ? 'admin' : 'member'
 }
 
 const pendingNavigation = (session: Session, bootstrap: NavigationIdentity | null) => {
@@ -63,6 +63,22 @@ export const Navbar = ({ initial }: { initial: NavigationIdentity }) => {
   const [bootstrap, setBootstrap] = useState<NavigationIdentity | null>(initial)
 
   useLiveRouteViewer({ session, auth, viewer })
+
+  const sessionNeedsRoleRefresh =
+    viewer.data?.isAdmin === true &&
+    viewer.data.id === session.data?.user.id &&
+    auth.isAuthenticated &&
+    !viewer.isError &&
+    sessionDeniesAdmin(session)
+
+  const { refetch } = session
+
+  useEffect(() => {
+    // A live promotion can arrive before the browser has refreshed its session.
+    if (sessionNeedsRoleRefresh) {
+      void refetch()
+    }
+  }, [sessionNeedsRoleRefresh, refetch])
 
   const live = liveNavigation(session, auth, viewer)
   const identity = live ?? pendingNavigation(session, bootstrap)

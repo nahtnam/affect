@@ -11,7 +11,7 @@ import { RoutePending } from './route-pending'
 import { routeTree } from './routeTree.gen'
 
 export type LiveRouteSession =
-  | { id: string; expiresAt: number; connectionCount: number }
+  | { id: string; expiresAt: number; connectionCount: number; isAdmin: boolean }
   | 'unavailable'
   | null
 

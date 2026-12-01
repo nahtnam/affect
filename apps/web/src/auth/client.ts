@@ -9,3 +9,9 @@ export const authClient = createAuthClient({
 
 export const hasAdminRole = (role: string | null | undefined) =>
   EffectString.split(role ?? '', ',').includes('admin')
+
+export const sessionDeniesAdmin = (session: ReturnType<typeof authClient.useSession>) =>
+  !session.isPending &&
+  session.error === null &&
+  session.data !== null &&
+  !hasAdminRole(session.data.user.role)

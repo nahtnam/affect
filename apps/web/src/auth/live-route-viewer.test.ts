@@ -36,6 +36,7 @@ const fixture = () => {
     connectionCount: connected.connectionCount,
     expiresAt: DateTime.nowUnsafe().epochMilliseconds + 60_000,
     id: admin.id,
+    isAdmin: true,
   }
 
   const context: RouterContext = {
@@ -100,6 +101,13 @@ describe('client route viewer', () => {
 
     context.privateViewer.setLive({ ...live, connectionCount: 2 })
     expect(readRouteViewer()).toStrictEqual({ id: admin.id, isAdmin: true })
+  })
+
+  it('rechecks when the live viewer still reports admin for a member session', () => {
+    const { context, live, readRouteViewer } = fixture()
+
+    context.privateViewer.setLive({ ...live, isAdmin: false })
+    expect(readRouteViewer()).toBe('unavailable')
   })
 
   it('rejects expired, mismatched, or cleared identity evidence', () => {

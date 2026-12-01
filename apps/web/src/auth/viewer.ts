@@ -65,6 +65,10 @@ export const liveRouteViewer = ({
     !viewer.isInvalidated &&
     viewer.data?.id === live.id
   ) {
+    if (viewer.data.isAdmin && !live.isAdmin) {
+      return 'unavailable'
+    }
+
     return { id: viewer.data.id, isAdmin: viewer.data.isAdmin }
   }
 
