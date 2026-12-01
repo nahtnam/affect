@@ -1,3 +1,4 @@
+import { getSessionCookie } from 'better-auth/cookies'
 import { Effect, Schema, String } from 'effect'
 
 const readOnlySession = '?disableCookieCache=true&disableRefresh=true'
@@ -35,7 +36,7 @@ export const readSessionToken = Effect.fn('Auth.readSessionToken')(function* rea
   signal: AbortSignal
   fetchEndpoint?: typeof fetch
 }) {
-  if (cookie === null || cookie === '') {
+  if (cookie === null || getSessionCookie(new Headers({ cookie })) === null) {
     return null
   }
 

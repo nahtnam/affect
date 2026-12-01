@@ -4,14 +4,16 @@ import {
   HeadContent,
   Outlet,
   Scripts,
-  useRouter,
+  useMatch,
 } from '@tanstack/react-router'
-import type { ErrorComponentProps } from '@tanstack/react-router'
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, useEffect } from 'react'
 import type { ReactNode } from 'react'
 
+import { authClient, sessionDeniesAdmin } from '#/auth/client'
 import { Navbar } from '#/auth/navigation'
-import { Button } from '#/components/ui/button'
+import { safeReturnTo } from '#/auth/return-to'
+import { loadInitialNavigation } from '#/auth/viewer'
+import { RouteError } from '#/route-error'
 import ConvexProvider from '#/integrations/convex/provider'
 import PostHogProvider from '#/integrations/posthog/provider'
 import type { RouterContext } from '#/router'
@@ -27,29 +29,59 @@ const DevelopmentDevtools =
       })
     : null
 
-const RouteError = ({ reset }: ErrorComponentProps) => {
-  const router = useRouter()
-
-  return (
-    <div
-      className="mx-auto flex w-full max-w-5xl flex-1 flex-col items-start gap-4 px-6 py-16"
-      role="alert"
-    >
-      <h1 className="text-xl font-semibold">Something went wrong</h1>
-      <Button
-        onClick={() => {
-          void router.invalidate().then(reset)
-        }}
-        type="button"
-      >
-        Try again
-      </Button>
-    </div>
-  )
-}
-
 const RootDocument = ({ children }: { children: ReactNode }) => {
-  const { convexQueryClient } = Route.useRouteContext()
+  const { convexQueryClient, navigation } = Route.useRouteContext()
+  const session = authClient.useSession()
+
+  const adminRoute = useMatch({
+    from: '/_with-admin',
+    shouldThrow: false,
+    select: (match) => match.status === 'success',
+  })
+
+  const signInReturnTo = useMatch({
+    from: '/_without-user/sign-in/',
+    shouldThrow: false,
+    select: (match) => (match.status === 'success' ? safeReturnTo(match.search) : undefined),
+  })
+
+  // A nested route can finish hydration after the navbar has received the session.
+  const hideAdminContent = adminRoute === true && sessionDeniesAdmin(session)
+
+  const signedIn = !session.isPending && session.error === null && session.data !== null
+  const returnAfterSignIn = signedIn ? signInReturnTo : undefined
+  const signInUnavailable = signInReturnTo !== undefined && session.error !== null
+
+  const hideMain = hideAdminContent || returnAfterSignIn !== undefined
+
+  useEffect(() => {
+    if (returnAfterSignIn !== undefined) {
+      // Re-enter through the server so a stale browser session cannot bounce between routes.
+      window.location.replace(returnAfterSignIn)
+    }
+  }, [returnAfterSignIn])
+
+  useEffect(() => {
+    const hideBeforeCache = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        document.documentElement.style.visibility = 'hidden'
+      }
+    }
+
+    const recheckAfterRestore = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        window.location.reload()
+      }
+    }
+
+    window.addEventListener('pagehide', hideBeforeCache)
+    window.addEventListener('pageshow', recheckAfterRestore)
+
+    return () => {
+      window.removeEventListener('pagehide', hideBeforeCache)
+      window.removeEventListener('pageshow', recheckAfterRestore)
+    }
+  }, [])
 
   return (
     <html lang="en">
@@ -63,9 +95,20 @@ const RootDocument = ({ children }: { children: ReactNode }) => {
               <a className="sr-only focus:not-sr-only focus:p-3" href="#main-content">
                 Skip to content
               </a>
-              <Navbar />
-              <main className="flex flex-1 flex-col" id="main-content" tabIndex={-1}>
-                {children}
+              <Navbar initial={navigation.initial} session={session} />
+              <main
+                className={hideMain ? 'hidden' : 'flex flex-1 flex-col'}
+                hidden={hideMain}
+                id="main-content"
+                tabIndex={-1}
+              >
+                {signInUnavailable ? (
+                  <div className="mx-auto w-full max-w-5xl px-6 py-16" role="alert">
+                    <h1 className="text-xl font-semibold">Could not verify your session.</h1>
+                  </div>
+                ) : (
+                  children
+                )}
               </main>
             </div>
             {DevelopmentDevtools === null ? null : (
@@ -84,6 +127,7 @@ const RootDocument = ({ children }: { children: ReactNode }) => {
 }
 
 export const Route = createRootRouteWithContext<RouterContext>()({
+  beforeLoad: ({ context }) => loadInitialNavigation(context),
   component: Outlet,
   errorComponent: RouteError,
   head: () => ({

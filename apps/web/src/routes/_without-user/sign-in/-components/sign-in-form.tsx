@@ -1,3 +1,4 @@
+import { getGlobalBroadcastChannel } from 'better-auth/client'
 import { useActionState } from 'react'
 import { Predicate, String } from 'effect'
 
@@ -93,6 +94,8 @@ const submit = async (
     const result = verify
       ? await authClient.signIn.emailOtp({
           email,
+          // This tab is about to load a new document. Only siblings need the session signal.
+          fetchOptions: { disableSignal: true },
           otp: formString(otpValue),
         })
       : await requestCode(email)
@@ -106,6 +109,12 @@ const submit = async (
     }
 
     if (verify) {
+      // The OTP plugin refreshes this tab's session. Notify other open tabs too.
+      getGlobalBroadcastChannel().post({
+        event: 'session',
+        data: { trigger: 'getSession' },
+        clientId: performance.timeOrigin.toString(),
+      })
       window.location.replace(returnTo)
     }
 

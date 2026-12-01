@@ -4,6 +4,7 @@ import type { ConvexHttpClient } from 'convex/browser'
 import { Effect } from 'effect'
 
 import { env } from '#/env'
+import type { RouterContext } from '#/router'
 import { api } from '@convex/_generated/api'
 
 import { authOrigin } from './auth-origin.server'
@@ -69,4 +70,17 @@ export const readViewer = async (client: ConvexHttpClient) => {
   } catch {
     throw identityUnavailable()
   }
+}
+
+export const readDocumentViewer = ({ convexQueryClient, privateViewer }: RouterContext) => {
+  const client = convexQueryClient.serverHttpClient
+
+  if (client === undefined) {
+    throw identityUnavailable()
+  }
+
+  // The root and its route guard verify the same credentials for this document.
+  privateViewer.request ??= readViewer(client)
+
+  return privateViewer.request
 }

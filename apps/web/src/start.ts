@@ -8,14 +8,16 @@ import {
 import { authOrigin } from '#/auth/auth-origin.server'
 import { privateHeaders } from '#/auth/private-headers'
 
-const privateDocuments = /^\/(?:app|admin|sign-in)\/*$/iu
-
-const preventPrivateDocumentCaching = createMiddleware().server(async ({ next, request }) => {
+const preventPrivateDocumentCaching = createMiddleware().server(async ({ handlerType, next }) => {
   // TanStack Start's middleware callback must await the framework continuation.
   const continuation = next
   const result = await continuation()
 
-  if (!privateDocuments.test(new URL(request.url).pathname)) {
+  const { headers: originalHeaders, status } = result.response
+  const isDocument = /^text\/html(?:\s*;|$)/iu.test(originalHeaders.get('content-type') ?? '')
+  const isRedirect = status >= 300 && status < 400
+
+  if (handlerType !== 'router' || !(isDocument || isRedirect)) {
     return result
   }
 
