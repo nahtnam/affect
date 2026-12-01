@@ -4,7 +4,8 @@ import { useEffect, useState } from 'react'
 
 import { Button } from '#/components/ui/button'
 
-import { authClient, hasAdminRole, sessionDeniesAdmin } from './client'
+import { hasAdminRole, sessionDeniesAdmin } from './client'
+import type { authClient } from './client'
 import { useLiveRouteViewer } from './live-route-viewer'
 import { SignOut } from './sign-out'
 import { viewerQuery } from './viewer'
@@ -56,9 +57,8 @@ const pendingNavigation = (session: Session, bootstrap: NavigationIdentity | nul
   return bootstrap === 'admin' && hasAdminRole(session.data.user.role) ? 'admin' : 'member'
 }
 
-export const Navbar = ({ initial }: { initial: NavigationIdentity }) => {
+export const Navbar = ({ initial, session }: { initial: NavigationIdentity; session: Session }) => {
   const auth = useConvexAuth()
-  const session = authClient.useSession()
   const viewer = viewerQuery.useQuery({}, { enabled: auth.isAuthenticated })
   const [bootstrap, setBootstrap] = useState<NavigationIdentity | null>(initial)
 

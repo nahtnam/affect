@@ -4,10 +4,12 @@ import {
   HeadContent,
   Outlet,
   Scripts,
+  useMatch,
 } from '@tanstack/react-router'
 import { lazy, Suspense, useEffect } from 'react'
 import type { ReactNode } from 'react'
 
+import { authClient, sessionDeniesAdmin } from '#/auth/client'
 import { Navbar } from '#/auth/navigation'
 import { loadInitialNavigation } from '#/auth/viewer'
 import { RouteError } from '#/route-error'
@@ -28,6 +30,16 @@ const DevelopmentDevtools =
 
 const RootDocument = ({ children }: { children: ReactNode }) => {
   const { convexQueryClient, navigation } = Route.useRouteContext()
+  const session = authClient.useSession()
+
+  const adminRoute = useMatch({
+    from: '/_with-admin',
+    shouldThrow: false,
+    select: (match) => match.status === 'success',
+  })
+
+  // A nested route can finish hydration after the navbar has received the session.
+  const hideAdminContent = adminRoute === true && sessionDeniesAdmin(session)
 
   useEffect(() => {
     const hideBeforeCache = (event: PageTransitionEvent) => {
@@ -63,8 +75,13 @@ const RootDocument = ({ children }: { children: ReactNode }) => {
               <a className="sr-only focus:not-sr-only focus:p-3" href="#main-content">
                 Skip to content
               </a>
-              <Navbar initial={navigation.initial} />
-              <main className="flex flex-1 flex-col" id="main-content" tabIndex={-1}>
+              <Navbar initial={navigation.initial} session={session} />
+              <main
+                className={hideAdminContent ? 'hidden' : 'flex flex-1 flex-col'}
+                hidden={hideAdminContent}
+                id="main-content"
+                tabIndex={-1}
+              >
                 {children}
               </main>
             </div>
