@@ -174,9 +174,9 @@ if (invocation === 'git') {
   if (args.some((arg) => arg.includes('/check.yml/runs'))) {
     console.log('${revision}\\tpush\\tcompleted\\tsuccess')
   }
-  if (args.some((arg) => arg.includes('/actions/variables?'))) {
+  if (args.some((arg) => arg.includes('/contents/.github?ref=main'))) {
     if (existsSync('fail-lane-check')) process.exit(8)
-    if (existsSync('ci-lane')) console.log('true')
+    console.log(existsSync('ci-lane') ? 'true' : 'false')
   }
   if (args.includes('repos/test-org/${slug}')) {
     if (${freshRepository} && !existsSync('repo-provisioned')) {
@@ -345,6 +345,19 @@ describe('Alchemy launcher', () => {
       previewToken: 'fixture-ci-mail-token',
       stage: 'pr-12',
     })
+  })
+
+  it('refuses a CI apply when the repository marker was removed before launch', () => {
+    const current = fixture()
+
+    const result = current.run(['--ci', 'pr-12', revision], {
+      ...trustedEnv,
+      AFFECT_PREVIEW_DEPLOY_CONFIG: encodePreviewConfig(previewConfig),
+    })
+
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('The trusted CI preview lane is disabled on main')
+    expect(current.calls()).not.toContain('alchemy-ci-apply.ts')
   })
 
   it.each([

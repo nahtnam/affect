@@ -16,9 +16,10 @@ permissions: {}
 
 jobs:
   validate:
-    # Reserve AFFECT_PREVIEW_CI_ENABLED for repository-level opt-in.
-    if: vars.AFFECT_PREVIEW_CI_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.ref_protected
+    if: github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       stage: ${{ steps.request.outputs.stage }}
       sha: ${{ steps.request.outputs.sha }}
@@ -27,17 +28,21 @@ jobs:
         id: request
         shell: bash
         env:
-          PREVIEW_CI_ENABLED: ${{ vars.AFFECT_PREVIEW_CI_ENABLED }}
+          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ inputs.pr_number }}
           REVIEWED_SHA: ${{ inputs.reviewed_sha }}
         run: |
-          # Actions expression string comparisons are case-insensitive.
-          if [[ "$PREVIEW_CI_ENABLED" != true || "$GITHUB_REF" != refs/heads/main ]]; then
-            echo 'Preview deployment requires explicit opt-in and the main branch.' >&2
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo 'Preview deployment requires the main branch.' >&2
             exit 1
           fi
           if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]{0,8}$ || ! "$REVIEWED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo 'Provide a pull request number and a full lowercase commit SHA.' >&2
+            exit 1
+          fi
+          if ! lane=$(gh api --hostname github.com "repos/$GITHUB_REPOSITORY/contents/.github?ref=main" \
+            --jq 'any(.[]; .name == "affect-preview-ci" and .type == "file")') || [[ "$lane" != true ]]; then
+            echo 'Preview deployment requires .github/affect-preview-ci on main.' >&2
             exit 1
           fi
           printf 'stage=pr-%s\nsha=%s\n' "$PR_NUMBER" "$REVIEWED_SHA" >> "$GITHUB_OUTPUT"
@@ -67,6 +72,11 @@ jobs:
           STAGE: ${{ needs.validate.outputs.stage }}
           REVIEWED_SHA: ${{ needs.validate.outputs.sha }}
         run: |
+          if ! lane=$(gh api --hostname github.com "repos/$GITHUB_REPOSITORY/contents/.github?ref=main" \
+            --jq 'any(.[]; .name == "affect-preview-ci" and .type == "file")') || [[ "$lane" != true ]]; then
+            echo 'Preview deployment lane is disabled.' >&2
+            exit 1
+          fi
           pr_number="${STAGE#pr-}"
           repository=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
           if ! pull=$(gh api --hostname github.com "repos/$GITHUB_REPOSITORY/pulls/$pr_number" \

@@ -192,30 +192,39 @@ const checkRepository = (target: ReturnType<typeof alchemyTarget>, revision: str
   }
 }
 
-const guardPreviewLane = (target: ReturnType<typeof alchemyTarget>) => {
+const guardPreviewLane = ({
+  target,
+  trusted,
+}: {
+  target: ReturnType<typeof alchemyTarget>
+  trusted: boolean
+}) => {
   if (target.production || target.rehearsal) {
     return
   }
 
-  const variable = gh([
+  const lane = gh([
     'api',
     '--hostname',
     'github.com',
-    `repos/${target.repository}/actions/variables?per_page=100`,
-    '--paginate',
+    `repos/${target.repository}/contents/.github?ref=main`,
     '--jq',
-    '.variables[] | select(.name == "AFFECT_PREVIEW_CI_ENABLED") | .value',
+    'any(.[]; .name == "affect-preview-ci" and .type == "file")',
   ])
 
-  if (variable.status !== 0) {
+  const enabled = String.trim(lane.stdout ?? '')
+
+  if (lane.status !== 0 || (enabled !== 'true' && enabled !== 'false')) {
     throw new Error(
       'Could not verify the preview apply lane. Use the trusted CI entry point once enabled.',
     )
   }
 
-  const value = String.trim(variable.stdout ?? '')
+  if (trusted && enabled === 'false') {
+    throw new Error('The trusted CI preview lane is disabled on main.')
+  }
 
-  if (value !== '' && value !== 'false') {
+  if (!trusted && enabled === 'true') {
     throw new Error('This repository routes preview applies through trusted GitHub Actions.')
   }
 }
@@ -338,8 +347,8 @@ const deploy = async ({
   const githubToken = expectedRevision === undefined ? githubIdentity(target.owner) : undefined
   const { repositoryUrl, seedRepository, hasOrigin } = checkRepository(target, revision)
 
-  if (!plan && expectedRevision === undefined) {
-    guardPreviewLane(target)
+  if (!plan) {
+    guardPreviewLane({ target, trusted: expectedRevision !== undefined })
   }
 
   const route =
