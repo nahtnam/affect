@@ -50,6 +50,7 @@ const RootDocument = ({ children }: { children: ReactNode }) => {
 
   const signedIn = !session.isPending && session.error === null && session.data !== null
   const returnAfterSignIn = signedIn ? signInReturnTo : undefined
+  const signInUnavailable = signInReturnTo !== undefined && session.error !== null
 
   const hideMain = hideAdminContent || returnAfterSignIn !== undefined
 
@@ -101,7 +102,13 @@ const RootDocument = ({ children }: { children: ReactNode }) => {
                 id="main-content"
                 tabIndex={-1}
               >
-                {children}
+                {signInUnavailable ? (
+                  <div className="mx-auto w-full max-w-5xl px-6 py-16" role="alert">
+                    <h1 className="text-xl font-semibold">Could not verify your session.</h1>
+                  </div>
+                ) : (
+                  children
+                )}
               </main>
             </div>
             {DevelopmentDevtools === null ? null : (
