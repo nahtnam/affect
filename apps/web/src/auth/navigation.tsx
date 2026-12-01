@@ -1,11 +1,10 @@
 import { Link } from '@tanstack/react-router'
 import { useConvexAuth } from 'convex/react'
-import { String as EffectString } from 'effect'
 import { useState } from 'react'
 
 import { Button } from '#/components/ui/button'
 
-import { authClient } from './client'
+import { authClient, hasAdminRole } from './client'
 import { useLiveRouteViewer } from './live-route-viewer'
 import { SignOut } from './sign-out'
 import { viewerQuery } from './viewer'
@@ -54,9 +53,7 @@ const pendingNavigation = (session: Session, bootstrap: NavigationIdentity | nul
     return bootstrap
   }
 
-  const roles = EffectString.split(session.data.user.role ?? '', ',')
-
-  return bootstrap === 'admin' && roles.includes('admin') ? 'admin' : 'member'
+  return bootstrap === 'admin' && hasAdminRole(session.data.user.role) ? 'admin' : 'member'
 }
 
 export const Navbar = ({ initial }: { initial: NavigationIdentity }) => {

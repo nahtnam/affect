@@ -5,12 +5,29 @@ import type { ReactNode } from 'react'
 
 import { Button } from '#/components/ui/button'
 
-import { authClient } from './client'
+import { authClient, hasAdminRole } from './client'
 import { safeReturnTo } from './return-to'
 import { fetchViewer, viewerQuery } from './viewer'
 
 const sessionEnded = (session: ReturnType<typeof authClient.useSession>) =>
   !session.isPending && session.error === null && session.data === null
+
+const adminAccessLost = (
+  session: ReturnType<typeof authClient.useSession>,
+  authenticated: boolean,
+  liveAdmin: boolean | undefined,
+) => {
+  if (authenticated && liveAdmin !== undefined) {
+    return !liveAdmin
+  }
+
+  return (
+    !session.isPending &&
+    session.error === null &&
+    session.data !== null &&
+    !hasAdminRole(session.data.user.role)
+  )
+}
 
 export const ProtectedContent = ({
   children,
@@ -35,7 +52,9 @@ export const ProtectedContent = ({
     sessionEnded(session) || (isAuthenticated && viewer.data === null && !viewer.isError)
 
   const transportUnavailable = !isLoading && !isAuthenticated
-  const adminDenied = requireAdmin && viewer.data?.isAdmin === false
+
+  const adminDenied =
+    requireAdmin && adminAccessLost(session, isAuthenticated, viewer.data?.isAdmin)
 
   useEffect(() => {
     let active = true
