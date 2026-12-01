@@ -6,12 +6,14 @@ import * as Convex from '@samebase/alchemy-convex'
 import * as Alchemy from 'alchemy'
 import { map as mapOutput } from 'alchemy/Output'
 import { FetchHttpClient, HttpClient, HttpClientRequest } from 'effect/http'
-import { Array as Arr, Config, Effect, Layer, Option, Redacted, Schema, String } from 'effect'
+import { Array as Arr, Effect, Layer, Option, Redacted, Schema, String } from 'effect'
 
-import { alchemyTarget, isAlchemyEmailAddress, previewIngressIssue } from './scripts/alchemy-target'
+import { alchemyBindings, readAlchemyEnv } from './scripts/alchemy-env'
+import { alchemyTarget, previewIngressIssue } from './scripts/alchemy-target'
 
 const project = env['AFFECT_PROJECT_NAME']
 const target = alchemyTarget({ project, stage: env['AFFECT_ALCHEMY_STAGE'] ?? '', env })
+const settings = readAlchemyEnv({ env, target })
 
 const accessToken = env['CONVEX_ACCESS_TOKEN']
 
@@ -21,27 +23,16 @@ if (accessToken === undefined || accessToken === '') {
 
 const credentials = Convex.fromValues({ accessToken: Redacted.make(accessToken) })
 
-const rehearsalMail = () => {
-  const sender = env['AFFECT_REHEARSAL_EMAIL_FROM']
-  const token = String.trim(env['AFFECT_REHEARSAL_EMAIL_TOKEN'] ?? '')
-
-  if (!isAlchemyEmailAddress(sender) || token === '') {
-    throw new Error('A rehearsal needs a verified sender address and an Email Sending token.')
+const managedEmail = Effect.gen(function* managedEmail() {
+  if (!target.production) {
+    return yield* Effect.die(new Error('Only the production stack provisions email resources.'))
   }
 
-  return { sender, token: Redacted.make(token) }
-}
-
-const rehearsalEmail = target.rehearsal ? rehearsalMail() : undefined
-
-const managedEmail = Effect.gen(function* managedEmail() {
-  const sender = target.production
-    ? yield* Cloudflare.Email.SendingSubdomain('Mail', {
-        zoneId: target.routing.zoneId,
-        name: target.mailDomain,
-        previewEnabled: false,
-      }).pipe(Alchemy.RemovalPolicy.retain())
-    : yield* Cloudflare.Email.SendingSubdomain.ref('Mail', { stage: 'prod' })
+  const sender = yield* Cloudflare.Email.SendingSubdomain('Mail', {
+    zoneId: target.routing.zoneId,
+    name: target.mailDomain,
+    previewEnabled: false,
+  }).pipe(Alchemy.RemovalPolicy.retain())
 
   const emailToken = yield* Cloudflare.ApiToken.AccountApiToken('EmailToken', {
     name: `affect-${target.worker}-email`,
@@ -62,16 +53,14 @@ const managedEmail = Effect.gen(function* managedEmail() {
 })
 
 const projectResource = Effect.gen(function* projectResource() {
-  if (target.rehearsal) {
-    return yield* Convex.Project('RehearsalProject', {
+  if (!target.production) {
+    return yield* Convex.Project(target.rehearsal ? 'RehearsalProject' : 'PreviewProject', {
       name: target.worker,
       deploymentType: 'dev',
     })
   }
 
-  return target.production
-    ? yield* Convex.Project('Project', { name: target.project })
-    : yield* Convex.Project.ref('Project', { stage: 'prod' })
+  return yield* Convex.Project('Project', { name: target.project })
 })
 
 const verifyTeam = Effect.gen(function* verifyTeam() {
@@ -279,20 +268,38 @@ const previewAccess = Effect.gen(function* previewAccess() {
 
 const stackName = `affect-${target.accountId}-${target.teamId}-${String.toLowerCase(target.owner)}_${target.project}`
 
+const stackIdentity = () => {
+  const account = { accountId: target.accountId }
+
+  if (target.rehearsal) {
+    return {
+      name: `${stackName}_rehearsal`,
+      state: { ...account, workerName: 'affect-rehearsal-state' },
+    }
+  }
+
+  if (!target.production) {
+    return {
+      name: `${stackName}_preview`,
+      state: { ...account, workerName: 'affect-preview-state' },
+    }
+  }
+
+  return { name: stackName, state: account }
+}
+
+const identity = stackIdentity()
+
 export default Alchemy.Stack(
-  target.rehearsal ? `${stackName}_rehearsal` : stackName,
+  identity.name,
   {
     providers: Layer.mergeAll(
       Cloudflare.providers(),
-      target.rehearsal ? Layer.empty : GitHub.providers(),
+      target.production ? GitHub.providers() : Layer.empty,
       Convex.providers(credentials),
       Alchemy.RandomProvider(),
     ).pipe(Layer.provideMerge(FetchHttpClient.layer)),
-    state: Cloudflare.state(
-      target.rehearsal
-        ? { accountId: target.accountId, workerName: 'affect-rehearsal-state' }
-        : { accountId: target.accountId },
-    ),
+    state: Cloudflare.state(identity.state),
   },
   Effect.gen(function* stack() {
     const { stage } = yield* Alchemy.Stack
@@ -307,17 +314,6 @@ export default Alchemy.Stack(
     yield* verifyTeam
     yield* verifyRouting
     yield* verifyPreviewIngress
-
-    const posthogHost = yield* Config.option(Config.String('AFFECT_POSTHOG_HOST'))
-    const posthogKey = yield* Config.option(Config.String('AFFECT_POSTHOG_KEY'))
-
-    if (Option.isSome(posthogHost) !== Option.isSome(posthogKey)) {
-      return yield* Effect.die(
-        new Error('Set both AFFECT_POSTHOG_HOST and AFFECT_POSTHOG_KEY, or omit both.'),
-      )
-    }
-
-    const senderName = yield* Config.option(Config.String('AFFECT_EMAIL_FROM_NAME'))
 
     if (target.production) {
       yield* GitHub.Repository('Repository', {
@@ -335,28 +331,20 @@ export default Alchemy.Stack(
       })
     }
 
-    const emailSettings = rehearsalEmail ?? (yield* managedEmail)
+    const productionEmail = target.production ? yield* managedEmail : undefined
     const convexProject = yield* projectResource
-
     const authSecret = yield* Alchemy.makeRandom('AuthSecret')
 
-    const backendEnv = {
-      BETTER_AUTH_SECRET: authSecret,
-      CLOUDFLARE_ACCOUNT_ID: accountId,
-      CLOUDFLARE_API_TOKEN: emailSettings.token,
-      EMAIL_FROM: emailSettings.sender,
-      SITE_URL: target.origin,
-      TRUSTED_ORIGINS: target.origin,
-      POSTHOG_PROJECT_TOKEN: Redacted.make(Option.getOrElse(posthogKey, () => '')),
-    }
-
-    if (Option.isSome(posthogHost)) {
-      Object.assign(backendEnv, { POSTHOG_HOST: posthogHost.value })
-    }
-
-    if (Option.isSome(senderName)) {
-      Object.assign(backendEnv, { EMAIL_FROM_NAME: senderName.value })
-    }
+    const { backendEnv, publicEnv } = alchemyBindings({
+      settings,
+      outputs: {
+        origin: target.origin,
+        accountId,
+        authSecret,
+        email: productionEmail,
+        emailDeliveryDisabled: target.previewAccess?.kind === 'public',
+      },
+    })
 
     const backend = yield* Convex.Deployment('Backend', {
       project: convexProject,
@@ -366,19 +354,6 @@ export default Alchemy.Stack(
       source: './convex',
       env: backendEnv,
     })
-
-    const publicEnv = {
-      VITE_SITE_URL: target.origin,
-      VITE_CONVEX_URL: backend.url,
-      VITE_CONVEX_SITE_URL: backend.siteUrl,
-    }
-
-    if (Option.isSome(posthogHost) && Option.isSome(posthogKey)) {
-      Object.assign(publicEnv, {
-        VITE_POSTHOG_HOST: posthogHost.value,
-        VITE_POSTHOG_KEY: posthogKey.value,
-      })
-    }
 
     const access = yield* previewAccess
     const { routing } = target
@@ -399,7 +374,7 @@ export default Alchemy.Stack(
       },
       compatibility: { date: '2026-10-26', flags: ['nodejs_compat'] },
       memo: { lockfile: true },
-      env: publicEnv,
+      env: publicEnv({ convexUrl: backend.url, convexSiteUrl: backend.siteUrl }),
     })
 
     return {

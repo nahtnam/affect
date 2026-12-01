@@ -8,7 +8,7 @@ import { internalAction } from './_generated/server'
 import { createAuthWithOtpDelivery } from './auth'
 import type { RenderedEmail } from './email'
 import { sendVerificationCode, verificationCodeLifetimeSeconds } from './email'
-import { authEnvironment, matchesEmailDeployment } from './env'
+import { authEnvironment, isEmailDeliveryDisabled, matchesEmailDeployment } from './env'
 import { isLocalDevelopmentOrigin } from './lib/localDevelopment'
 import { TracingLive } from './tracing'
 
@@ -24,6 +24,10 @@ export const sendCode = Effect.fn('AffectDev.sendSignInCode')(
     { cloudUrl, email, origin }: SendArgs,
     preview: boolean,
   ) {
+    if (isEmailDeliveryDisabled()) {
+      return { status: 'unavailable' as const }
+    }
+
     const settings = yield* authEnvironment
     const matches = yield* matchesEmailDeployment(cloudUrl)
 

@@ -1,5 +1,5 @@
 import { assert, describe, it } from '@effect/vitest'
-import { Effect, Fiber, Schema } from 'effect'
+import { Effect, Fiber, Logger, Schema } from 'effect'
 import { HttpClient, HttpClientResponse } from 'effect/http'
 import type { HttpClientRequest } from 'effect/http'
 import { TestClock } from 'effect/testing'
@@ -57,9 +57,40 @@ describe('verification email delivery', () => {
     vi.stubEnv('CLOUDFLARE_API_TOKEN', 'test-token')
     vi.stubEnv('EMAIL_FROM', 'auth@example.com')
     vi.stubEnv('EMAIL_FROM_NAME', undefined)
+    vi.stubEnv('PREVIEW_EMAIL_DELIVERY_DISABLED', undefined)
   })
 
   afterEach(() => vi.unstubAllEnvs())
+
+  for (const [label, disabled] of [
+    ['true', 'true'],
+    ['false', 'false'],
+    ['empty', ''],
+  ] as const) {
+    it.effect(`blocks delivery and capture without logging when the flag is ${label}`, () =>
+      Effect.gen(function* disabledDeliveryTest() {
+        vi.stubEnv('PREVIEW_EMAIL_DELIVERY_DISABLED', disabled)
+        const capture = vi.fn<(message: RenderedEmail) => void>()
+
+        const execute = vi.fn<() => Effect.Effect<never>>(() =>
+          Effect.die('Unexpected HTTP request'),
+        )
+
+        const log = vi.fn<() => void>()
+
+        const error = yield* sendVerificationCode('otp@example.com', '123456', capture).pipe(
+          Effect.provideService(HttpClient.HttpClient, HttpClient.make(execute)),
+          Effect.provideService(Logger.CurrentLoggers, new Set([Logger.make(log)])),
+          Effect.flip,
+        )
+
+        assert.strictEqual(error.message, 'Could not send sign-in code.')
+        assert.strictEqual(capture.mock.calls.length, 0)
+        assert.strictEqual(execute.mock.calls.length, 0)
+        assert.strictEqual(log.mock.calls.length, 0)
+      }),
+    )
+  }
 
   it.effect('sends the configured name as native JSON with quotes, backslashes and Unicode', () => {
     const name = 'Affect "Auth" \\ チーム'

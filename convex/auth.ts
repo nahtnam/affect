@@ -13,7 +13,7 @@ import { ConvexError, v } from 'convex/values'
 import { Cause, Effect, Redacted, String } from 'effect'
 import { contains, findFirst, map } from 'effect/Array'
 import { FetchHttpClient } from 'effect/http'
-import { match } from 'effect/Option'
+import { isSome, match } from 'effect/Option'
 
 import { appName } from '../app-config'
 import { components } from './_generated/api'
@@ -22,8 +22,12 @@ import type { QueryCtx } from './_generated/server'
 import { query } from './_generated/server'
 import authConfig from './auth.config'
 import authSchema from './betterAuth/schema'
-import { sendVerificationCode, verificationCodeLifetimeSeconds } from './email'
-import { authEnvironment } from './env'
+import {
+  emailDeliveryErrorMessage,
+  sendVerificationCode,
+  verificationCodeLifetimeSeconds,
+} from './email'
+import { authEnvironment, isEmailDeliveryDisabled } from './env'
 import { TracingLive } from './tracing'
 
 export const authComponent = createClient<DataModel, typeof authSchema>(components.betterAuth, {
@@ -86,23 +90,34 @@ const authOptions = (ctx: GenericCtx<DataModel>, otpPlugin: typeof emailOTPPlugi
     appName,
     database: authComponent.adapter(ctx),
     hooks: {
-      before: createAuthMiddleware((hookContext) =>
-        match(
-          findFirst(otpRecipientEndpoints, (candidate) => candidate.path === hookContext.path),
-          {
-            onNone: () => Promise.resolve(),
-            onSome: (endpoint) => {
-              const parsed = endpoint.options.body.safeParse(hookContext.body)
+      before: createAuthMiddleware((hookContext) => {
+        const recipientEndpoint = findFirst(
+          otpRecipientEndpoints,
+          (candidate) => candidate.path === hookContext.path,
+        )
 
-              return parsed.success
-                ? Effect.runPromise(
-                    enforceOtpRecipientLimit(ctx, String.toLowerCase(parsed.data.email)),
-                  )
-                : Promise.resolve()
-            },
+        // Better Auth catches delivery failures after creating the OTP.
+        if (
+          isEmailDeliveryDisabled() &&
+          (isSome(recipientEndpoint) ||
+            hookContext.path === emailOTPPlugin.endpoints.requestEmailChangeEmailOTP.path)
+        ) {
+          throw new APIError('SERVICE_UNAVAILABLE', { message: emailDeliveryErrorMessage })
+        }
+
+        return match(recipientEndpoint, {
+          onNone: () => Promise.resolve(),
+          onSome: (endpoint) => {
+            const parsed = endpoint.options.body.safeParse(hookContext.body)
+
+            return parsed.success
+              ? Effect.runPromise(
+                  enforceOtpRecipientLimit(ctx, String.toLowerCase(parsed.data.email)),
+                )
+              : Promise.resolve()
           },
-        ),
-      ),
+        })
+      }),
     },
     plugins: [admin(), otpPlugin, convex({ authConfig })],
     // The native IP limiter stays disabled because forwarded headers are untrusted;

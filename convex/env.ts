@@ -3,6 +3,8 @@ import { Config, ConfigProvider, Effect, Schema, String } from 'effect'
 import { appName } from '../app-config'
 import { env } from './_generated/server'
 
+export const isEmailDeliveryDisabled = () => env.PREVIEW_EMAIL_DELIVERY_DISABLED !== undefined
+
 const provider = Effect.sync(() =>
   ConfigProvider.fromEnvRecord({
     BETTER_AUTH_SECRET: env.BETTER_AUTH_SECRET,

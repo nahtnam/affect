@@ -39,8 +39,12 @@ export default defineConfig({
   },
   overrides: [
     {
-      // The infrastructure launcher uses native process and stdio at its executable boundary.
-      files: ['scripts/alchemy-deploy.ts'],
+      // Infrastructure launcher and fixtures coordinate native processes and filesystem locks.
+      files: [
+        'scripts/alchemy-deploy.ts',
+        'scripts/alchemy-lock.ts',
+        'tests/alchemy-launcher.test.ts',
+      ],
       rules: {
         'effecttsgo/node-builtin-import': 'off',
       },

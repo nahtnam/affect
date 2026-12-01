@@ -2,7 +2,8 @@ import { Schema } from 'effect'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { cloudflareFetch, email, request, requestVerificationOTP, setup } from '../tests/auth'
-import { internal } from './_generated/api'
+import { components, internal } from './_generated/api'
+import { createAuth } from './auth'
 import { send } from './developmentEmail'
 
 const cloudUrl = 'https://dev-fixture.convex.cloud'
@@ -22,12 +23,79 @@ const Captured = Schema.Struct({
 
 describe('private development email bridge', () => {
   beforeEach(() => {
+    vi.stubEnv('PREVIEW_EMAIL_DELIVERY_DISABLED', undefined)
     vi.stubEnv('PREVIEW_INBOX_SECRET', undefined)
     vi.stubEnv('PREVIEW_INBOX_CLOUD_URL', undefined)
     vi.stubEnv('CONVEX_CLOUD_URL', cloudUrl)
     vi.stubEnv('SITE_URL', origin)
     vi.stubEnv('TRUSTED_ORIGINS', origin)
     vi.stubEnv('CLOUDFLARE_ACCOUNT_ID', '0123456789abcdef0123456789abcdef')
+  })
+
+  it('rejects OTP requests through Better Auth dispatch before issuing a code', async () => {
+    vi.stubEnv('PREVIEW_EMAIL_DELIVERY_DISABLED', 'true')
+    const t = setup()
+
+    await expect(
+      t.run((ctx) => createAuth(ctx).api.sendVerificationOTP({ body: { email, type: 'sign-in' } })),
+    ).rejects.toMatchObject({ message: 'Could not send sign-in code.', statusCode: 503 })
+
+    const verification: unknown = await t.run((ctx) =>
+      ctx.runQuery(components.betterAuth.adapter.findOne, {
+        model: 'verification',
+        where: [{ field: 'identifier', value: `sign-in-otp-${email}` }],
+      }),
+    )
+
+    expect(verification).toBeNull()
+    expect(cloudflareFetch).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['/email-otp/send-verification-otp', { email, type: 'sign-in' }],
+    ['/email-otp/request-password-reset', { email }],
+    ['/forget-password/email-otp', { email }],
+    ['/email-otp/request-email-change', { newEmail: email }],
+  ] as const)('rejects a direct backend request to %s without delivery', async (path, body) => {
+    vi.stubEnv('PREVIEW_EMAIL_DELIVERY_DISABLED', 'true')
+    const t = setup()
+
+    const response = await t.fetch(`/api/auth${path}`, {
+      ...request(),
+      body: Schema.encodeSync(Schema.fromJsonString(Schema.Unknown))(body),
+    })
+
+    expect(response.status).toBe(503)
+    await expect(response.json()).resolves.toMatchObject({
+      message: 'Could not send sign-in code.',
+    })
+    expect(cloudflareFetch).not.toHaveBeenCalled()
+  })
+
+  it('hides the bound preview inbox and disables the internal capture action', async () => {
+    const preview = 'https://preview.example.test'
+    const secret = 'synthetic-preview-secret-of-at-least-32-characters'
+    vi.stubEnv('PREVIEW_EMAIL_DELIVERY_DISABLED', 'true')
+    vi.stubEnv('PREVIEW_INBOX_SECRET', secret)
+    vi.stubEnv('PREVIEW_INBOX_CLOUD_URL', cloudUrl)
+    vi.stubEnv('SITE_URL', preview)
+    vi.stubEnv('TRUSTED_ORIGINS', preview)
+    const t = setup()
+
+    const response = await t.fetch('/affect-preview/email', {
+      body: Schema.encodeSync(Schema.fromJsonString(Schema.Unknown))({ email, origin: preview }),
+      method: 'POST',
+      headers: { authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' },
+    })
+
+    expect(response.status).toBe(404)
+    await expect(response.text()).resolves.toBe('')
+
+    vi.stubEnv('SITE_URL', origin)
+    vi.stubEnv('TRUSTED_ORIGINS', origin)
+    vi.stubEnv('CLOUDFLARE_ACCOUNT_ID', undefined)
+    await expect(t.action(action, args)).resolves.toStrictEqual({ status: 'unavailable' })
+    expect(cloudflareFetch).not.toHaveBeenCalled()
   })
 
   it('only captures through the authenticated preview bridge, even with provider settings', async () => {

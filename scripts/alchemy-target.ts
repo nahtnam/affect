@@ -1,4 +1,6 @@
-import { Array, Schema, String } from 'effect'
+import { Array, Schema, String, pipe } from 'effect'
+
+import { appName } from '../app-config'
 
 const slug = Schema.String.check(
   Schema.isPattern(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u),
@@ -20,7 +22,28 @@ const stageName = Schema.String.check(Schema.isPattern(/^(?:prod|pr-[1-9][0-9]{0
 
 const repositoryName = Schema.String.check(Schema.isPattern(/^(?!\.{1,2}$)[a-z\d._-]{1,100}$/iu))
 
-export const isAlchemyEmailAddress = Schema.is(
+export const configuredAlchemyProject = () =>
+  pipe(
+    appName,
+    String.trim,
+    String.toLowerCase,
+    String.replaceAll(/[^a-z0-9]+/gu, '-'),
+    String.replaceAll(/^-|-$/gu, ''),
+  )
+
+export const alchemyInvocation = (args: readonly string[]) => {
+  const [first, second, extra] = args
+  const hasExplicitProject = second !== undefined
+  const stage = hasExplicitProject ? second : first
+
+  if (extra !== undefined || !Schema.is(stageName)(stage)) {
+    throw new Error('Usage: bun run infra:deploy [rehearsal-slug] <prod|pr-123>')
+  }
+
+  return { project: hasExplicitProject ? first : configuredAlchemyProject(), stage }
+}
+
+const isAlchemyEmailAddress = Schema.is(
   Schema.String.check(Schema.isPattern(/^[^\s@*,]+@[^\s@*,]+\.[^\s@*,]+$/u)),
 )
 

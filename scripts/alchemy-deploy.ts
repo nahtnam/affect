@@ -1,10 +1,15 @@
 import { spawnSync } from 'node:child_process'
-import { readFileSync, statSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import path from 'node:path'
 import { argv, env, execPath, stderr, stdout } from 'node:process'
 import { Array, Option, Record, String, pipe } from 'effect'
 import { parseEnv } from 'node:util'
 
-import { alchemyTarget, isAlchemyEmailAddress } from './alchemy-target'
+import { alchemyEnvKeys, readAlchemyEnv } from './alchemy-env'
+import { withAlchemyLocks } from './alchemy-lock'
+import { verifyPreviewSource, verifyPushCheck } from './alchemy-source'
+import { alchemyInvocation, alchemyTarget, configuredAlchemyProject } from './alchemy-target'
 
 const configKeys = [
   'AFFECT_GITHUB_OWNER',
@@ -16,28 +21,26 @@ const configKeys = [
   'AFFECT_WORKERS_SUBDOMAIN',
   'AFFECT_PREVIEW_ACCESS',
   'AFFECT_PREVIEW_EMAILS',
-  'AFFECT_EMAIL_FROM_NAME',
-  'AFFECT_POSTHOG_HOST',
-  'AFFECT_POSTHOG_KEY',
   'ALCHEMY_PROFILE',
   'CLOUDFLARE_ACCOUNT_ID',
   'CLOUDFLARE_API_TOKEN',
   'CONVEX_ACCESS_TOKEN',
 ] as const
 
-const rehearsalEmailKeys = ['AFFECT_REHEARSAL_EMAIL_FROM', 'AFFECT_REHEARSAL_EMAIL_TOKEN'] as const
+const readSettings = (filePath: string, label: string, required = false) => {
+  try {
+    return parseEnv(readFileSync(filePath, 'utf-8'))
+  } catch (error) {
+    if (!required && error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+      return {}
+    }
 
-const config = () => {
-  const path = '.env.alchemy.local'
-
-  const file =
-    statSync(path, { throwIfNoEntry: false }) === undefined
-      ? {}
-      : parseEnv(readFileSync(path, 'utf-8'))
-
-  return (keys: readonly string[]) =>
-    Record.fromEntries(Array.map((key: string) => [key, file[key] ?? env[key]] as const)(keys))
+    throw new Error(`Could not read the ${label} settings file.`, { cause: error })
+  }
 }
+
+const selectSettings = (keys: readonly string[], values: NodeJS.ProcessEnv) =>
+  Record.fromEntries(Array.map((key: string) => [key, values[key]] as const)(keys))
 
 const gitHubAuth = ['-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential']
 
@@ -88,43 +91,6 @@ const githubIdentity = (owner: string) => {
   return String.trim(token.stdout)
 }
 
-const checkRehearsal = (target: ReturnType<typeof alchemyTarget>, revision: string) => {
-  const pullRequest = gh([
-    'api',
-    '--hostname',
-    'github.com',
-    `repos/${target.repository}/pulls/${String.slice(3)(target.stage)}`,
-    '--jq',
-    '[.state, .head.sha, (.head.repo.full_name | ascii_downcase), (.base.repo.full_name | ascii_downcase)] | @tsv',
-  ])
-
-  const repository = String.toLowerCase(target.repository)
-
-  if (
-    pullRequest.status !== 0 ||
-    String.trim(pullRequest.stdout) !== `open\t${revision}\t${repository}\t${repository}`
-  ) {
-    throw new Error(
-      'A rehearsal requires the exact head of an open pull request from the same repository.',
-    )
-  }
-
-  const check = gh([
-    'api',
-    '--hostname',
-    'github.com',
-    `repos/${target.repository}/actions/workflows/check.yml/runs?head_sha=${revision}&event=push&per_page=1`,
-    '--jq',
-    '.workflow_runs[0] | [.head_sha, .event, .status, .conclusion] | @tsv',
-  ])
-
-  if (check.status !== 0 || String.trim(check.stdout) !== `${revision}\tpush\tcompleted\tsuccess`) {
-    throw new Error(
-      'A rehearsal requires a successful GitHub Actions check.yml push run for the exact head.',
-    )
-  }
-}
-
 const checkRepository = (target: ReturnType<typeof alchemyTarget>, revision: string) => {
   const repositoryUrl = `https://github.com/${target.repository}.git`
 
@@ -148,10 +114,12 @@ const checkRepository = (target: ReturnType<typeof alchemyTarget>, revision: str
     throw new Error('Deploy previews from their own GitHub checkout.')
   }
 
-  if (target.rehearsal) {
-    checkRehearsal(target, revision)
+  if (!target.production) {
+    verifyPreviewSource(target, revision, gh)
 
-    return { repositoryUrl, seedRepository: false, hasOrigin: true }
+    if (target.rehearsal) {
+      return { repositoryUrl, seedRepository: false, hasOrigin: true }
+    }
   }
 
   const gitHubApi = spawnSync(
@@ -182,18 +150,7 @@ const checkRepository = (target: ReturnType<typeof alchemyTarget>, revision: str
   }
 
   if (!target.production) {
-    const pr = gh([
-      'api',
-      '--hostname',
-      'github.com',
-      `repos/${target.repository}/pulls/${String.slice(3)(target.stage)}`,
-      '--jq',
-      '.head.sha',
-    ])
-
-    if (pr.status !== 0 || String.trim(pr.stdout) !== revision) {
-      throw new Error('Preview deployment requires the exact pull request head.')
-    }
+    return { repositoryUrl, seedRepository: false, hasOrigin: true }
   }
 
   const upstream = git([...gitHubAuth, 'ls-remote', repositoryUrl], true)
@@ -205,52 +162,44 @@ const checkRepository = (target: ReturnType<typeof alchemyTarget>, revision: str
     Option.getOrUndefined,
   )
 
-  if (target.production && upstream !== '' && mainRevision !== revision) {
+  if (upstream !== '' && mainRevision !== revision) {
     throw new Error(
       'Production deploys require the exact commit on the target repository’s main branch.',
     )
   }
 
+  if (upstream !== '') {
+    verifyPushCheck(target.repository, revision, gh)
+  }
+
   return {
     repositoryUrl,
-    seedRepository: target.production && upstream === '',
+    seedRepository: upstream === '',
     hasOrigin: origin !== '',
   }
 }
 
-const main = () => {
-  const [project, stage = 'prod', extra] = argv.slice(2)
+const deploy = ({
+  target,
+  settings,
+  appSettings,
+  plan,
+  isCI,
+}: {
+  target: ReturnType<typeof alchemyTarget>
+  settings: NodeJS.ProcessEnv
+  appSettings: NodeJS.ProcessEnv
+  plan: boolean
+  isCI: boolean
+}) => {
+  const { project, stage } = target
 
-  if (project === undefined || extra !== undefined) {
-    throw new Error('Usage: bun run infra:deploy <project-slug> [prod|pr-123]')
-  }
-
-  const settingsFor = config()
-  const settings = settingsFor(configKeys)
-  const target = alchemyTarget({ project, stage, env: settings })
-  const rehearsalEmail: NodeJS.ProcessEnv = target.rehearsal ? settingsFor(rehearsalEmailKeys) : {}
-
-  if (target.rehearsal) {
-    if (!isAlchemyEmailAddress(rehearsalEmail['AFFECT_REHEARSAL_EMAIL_FROM'])) {
-      throw new Error('AFFECT_REHEARSAL_EMAIL_FROM must contain a full sender email address.')
-    }
-
-    if (String.trim(rehearsalEmail['AFFECT_REHEARSAL_EMAIL_TOKEN'] ?? '') === '') {
-      throw new Error('AFFECT_REHEARSAL_EMAIL_TOKEN is required for a rehearsal.')
-    }
-  }
-
-  const githubToken = githubIdentity(target.owner)
-
-  const statusArgs = target.rehearsal
-    ? ['status', '--porcelain', '--untracked-files=all']
-    : ['status', '--porcelain']
-
-  if (git(statusArgs, true) !== '') {
+  if (git(['status', '--porcelain', '--untracked-files=all'], true) !== '') {
     throw new Error('Deploy from a clean checkout so the deployed code matches a commit.')
   }
 
   const revision = git(['rev-parse', 'HEAD'], true)
+  const githubToken = githubIdentity(target.owner)
   const { repositoryUrl, seedRepository, hasOrigin } = checkRepository(target, revision)
 
   const route =
@@ -264,30 +213,41 @@ const main = () => {
     `GitHub ${target.repository}, Cloudflare account ${target.accountId} ${route}, Convex team ${target.teamId} project ${target.project}, stage ${stage}, revision ${revision}. Site ${target.origin}${access}.\n`,
   )
 
+  const childEnv: NodeJS.ProcessEnv = {
+    ...settings,
+    PATH: env['PATH'],
+    HOME: env['HOME'],
+    USER: env['USER'],
+    TMPDIR: env['TMPDIR'],
+    ...appSettings,
+    AFFECT_PROJECT_NAME: project,
+    AFFECT_ALCHEMY_STAGE: stage,
+  }
+
+  if (target.production) {
+    childEnv['GITHUB_TOKEN'] = githubToken
+  }
+
+  // In CI mode, a plan refuses to bootstrap or upgrade state without --yes.
+  if (plan || isCI) {
+    childEnv['CI'] = 'true'
+  }
+
   const result = spawnSync(
     execPath,
     [
       '--no-env-file',
       'run',
       'alchemy',
-      'deploy',
+      plan ? 'plan' : 'deploy',
       '--stage',
       stage,
-      '--yes',
+      ...(plan ? [] : ['--yes']),
       '--env-file',
       '/dev/null',
     ],
     {
-      env: {
-        ...settings,
-        PATH: env['PATH'],
-        HOME: env['HOME'],
-        USER: env['USER'],
-        TMPDIR: env['TMPDIR'],
-        ...(target.rehearsal ? rehearsalEmail : { GITHUB_TOKEN: githubToken }),
-        AFFECT_PROJECT_NAME: project,
-        AFFECT_ALCHEMY_STAGE: stage,
-      },
+      env: childEnv,
       stdio: 'inherit',
     },
   )
@@ -296,6 +256,10 @@ const main = () => {
     throw new Error(
       'Alchemy did not finish. Inspect its result before retrying with the same stage.',
     )
+  }
+
+  if (plan) {
+    return
   }
 
   if (seedRepository) {
@@ -314,6 +278,68 @@ const main = () => {
   }
 
   stdout.write(`Site: ${target.origin} | Source: https://github.com/${target.repository}\n`)
+}
+
+const main = () => {
+  const args = argv.slice(2)
+  const plan = args[0] === '--plan'
+  const { project, stage } = alchemyInvocation(plan ? args.slice(1) : args)
+  const connection = env['AFFECT_CONNECTION'] ?? 'default'
+
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(connection)) {
+    throw new Error('AFFECT_CONNECTION must be a lowercase connection name.')
+  }
+
+  const isCI = env['CI'] === 'true' || env['GITHUB_ACTIONS'] === 'true'
+  const configRoot = path.join(env['XDG_CONFIG_HOME'] ?? path.join(homedir(), '.config'), 'affect')
+
+  const connectionSettings = isCI
+    ? {}
+    : readSettings(
+        path.join(configRoot, 'connections', `${connection}.env`),
+        'provider connection',
+        connection !== 'default',
+      )
+
+  const legacy = isCI ? {} : readSettings('.env.alchemy.local', 'local deployment')
+  const settings = selectSettings(configKeys, { ...connectionSettings, ...env, ...legacy })
+  const target = alchemyTarget({ project, stage, env: settings })
+
+  if (!target.rehearsal && target.project !== configuredAlchemyProject()) {
+    throw new Error('The project slug must match app-config.ts outside a rehearsal.')
+  }
+
+  const stageSettings = isCI
+    ? {}
+    : readSettings(
+        path.join(
+          configRoot,
+          'projects',
+          target.project,
+          target.production ? 'production.env' : 'preview.env',
+        ),
+        'project stage',
+      )
+
+  const appSettings = selectSettings(alchemyEnvKeys(target), {
+    ...env,
+    ...legacy,
+    ...stageSettings,
+  })
+
+  readAlchemyEnv({ env: appSettings, target })
+
+  if (String.trim(settings['CONVEX_ACCESS_TOKEN'] ?? '') === '') {
+    throw new Error('Set the Convex team access token in the selected connection.')
+  }
+
+  withAlchemyLocks({
+    directory: path.join(homedir(), '.config', 'affect', 'deploy-locks'),
+    target,
+    run: () => {
+      deploy({ target, settings, appSettings, plan, isCI })
+    },
+  })
 }
 
 try {
