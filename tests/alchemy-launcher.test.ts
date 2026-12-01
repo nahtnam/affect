@@ -174,7 +174,7 @@ if (invocation === 'git') {
   if (args.some((arg) => arg.includes('/check.yml/runs'))) {
     console.log('${revision}\\tpush\\tcompleted\\tsuccess')
   }
-  if (args.some((arg) => arg.includes('/contents/.github?ref=main'))) {
+  if (args.some((arg) => arg.includes('/contents/.github?ref=refs/heads/main'))) {
     if (existsSync('fail-lane-check')) process.exit(8)
     console.log(existsSync('ci-lane') ? 'true' : 'false')
   }

@@ -40,7 +40,7 @@ jobs:
             echo 'Provide a pull request number and a full lowercase commit SHA.' >&2
             exit 1
           fi
-          if ! lane=$(gh api --hostname github.com "repos/$GITHUB_REPOSITORY/contents/.github?ref=main" \
+          if ! lane=$(gh api --hostname github.com "repos/$GITHUB_REPOSITORY/contents/.github?ref=refs/heads/main" \
             --jq 'any(.[]; .name == "affect-preview-ci" and .type == "file")') || [[ "$lane" != true ]]; then
             echo 'Preview deployment requires .github/affect-preview-ci on main.' >&2
             exit 1
@@ -57,6 +57,7 @@ jobs:
     # with self-review and protection bypass disabled.
     # Store the preview-only config exclusively in this environment.
     environment: affect-preview-deploy
+    # Drain the old apply lane and cancel waiting CI jobs before changing the marker.
     concurrency:
       group: affect-preview-deploy
       cancel-in-progress: false
@@ -72,7 +73,7 @@ jobs:
           STAGE: ${{ needs.validate.outputs.stage }}
           REVIEWED_SHA: ${{ needs.validate.outputs.sha }}
         run: |
-          if ! lane=$(gh api --hostname github.com "repos/$GITHUB_REPOSITORY/contents/.github?ref=main" \
+          if ! lane=$(gh api --hostname github.com "repos/$GITHUB_REPOSITORY/contents/.github?ref=refs/heads/main" \
             --jq 'any(.[]; .name == "affect-preview-ci" and .type == "file")') || [[ "$lane" != true ]]; then
             echo 'Preview deployment lane is disabled.' >&2
             exit 1

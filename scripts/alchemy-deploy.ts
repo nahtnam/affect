@@ -207,7 +207,7 @@ const guardPreviewLane = ({
     'api',
     '--hostname',
     'github.com',
-    `repos/${target.repository}/contents/.github?ref=main`,
+    `repos/${target.repository}/contents/.github?ref=refs/heads/main`,
     '--jq',
     'any(.[]; .name == "affect-preview-ci" and .type == "file")',
   ])
