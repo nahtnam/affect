@@ -1,14 +1,16 @@
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { argv, env, execPath, stderr, stdout } from 'node:process'
-import { Array, Effect, Option, Record, String, pipe } from 'effect'
+import { setImmediate as yieldToSignals, setTimeout as sleep } from 'node:timers/promises'
+import { Array, Effect, Option, Record, Schema, String, pipe } from 'effect'
 import { parseEnv } from 'node:util'
 
 import { readTrustedPreview, validateTrustedPreviewSettings } from './alchemy-ci'
 import { alchemyEnvKeys, readAlchemyEnv } from './alchemy-env'
-import { withAlchemyLocks } from './alchemy-lock'
+import { AlchemyShutdownUnconfirmedError, withAlchemyLocks } from './alchemy-lock'
 import { verifyPreviewSource, verifyPushCheck } from './alchemy-source'
 import { alchemyInvocation, alchemyTarget, configuredAlchemyProject } from './alchemy-target'
 
@@ -38,6 +40,98 @@ const ciKeys = [
   'CLOUDFLARE_API_TOKEN',
   'CONVEX_ACCESS_TOKEN',
 ] as const satisfies readonly ((typeof configKeys)[number] | 'AFFECT_PREVIEW_STATE_TOKEN')[]
+
+const shutdown = new AbortController()
+const shutdownTimeout = 30_000
+
+const interruptExitCodes = { SIGINT: 130, SIGTERM: 143 }
+const isInterrupt = Schema.is(Schema.Literals(['SIGINT', 'SIGTERM']))
+const isExitCode = Schema.is(Schema.Int)
+
+const interrupt = (signal: keyof typeof interruptExitCodes) => {
+  shutdown.abort(signal)
+}
+
+const checkInterrupted = () => {
+  if (shutdown.signal.aborted) {
+    throw new Error('Alchemy was interrupted. Inspect the stage before retrying.')
+  }
+}
+
+const isProcessError = Schema.is(Schema.Struct({ code: Schema.Literals(['ESRCH', 'EPERM']) }))
+
+const waitForProviderGroup = async (pid: number, deadline: number): Promise<boolean> => {
+  try {
+    process.kill(-pid, 0)
+  } catch (error) {
+    if (!isProcessError(error)) {
+      return false
+    }
+
+    // Treat EPERM, which macOS can return for zombies, as a group that still exists.
+    if (error.code === 'ESRCH') {
+      return true
+    }
+  }
+
+  if (performance.now() >= deadline) {
+    return false
+  }
+
+  await sleep(50)
+
+  return await waitForProviderGroup(pid, deadline)
+}
+
+const runProvider = async (args: string[], childEnv: NodeJS.ProcessEnv) => {
+  // The Git preflight uses synchronous children. Let queued signals run before starting Alchemy.
+  await yieldToSignals()
+  checkInterrupted()
+
+  const child = spawn(execPath, args, { detached: true, env: childEnv, stdio: 'inherit' })
+  const { pid } = child
+  const listeners = new AbortController()
+  let deadline: number | undefined
+
+  const interrupted = once(shutdown.signal, 'abort', { signal: listeners.signal }).then(() => {
+    deadline = performance.now() + shutdownTimeout
+    const signal: unknown = shutdown.signal.reason
+
+    if (child.exitCode === null && child.signalCode === null && isInterrupt(signal)) {
+      // Alchemy's Effect runtime stops and waits for its separately grouped provider children.
+      child.kill(signal)
+    }
+
+    return sleep(shutdownTimeout, undefined, { signal: listeners.signal })
+  })
+
+  let status: unknown
+
+  try {
+    const result = await Promise.race([once(child, 'exit'), interrupted]).catch(() => null)
+    status = result?.[0]
+
+    // The native runtime exits 130 after its scopes close. A signaled exit or a
+    // timeout leaves the status of any separately grouped provider child unknown.
+    if (
+      pid !== undefined &&
+      (!isExitCode(status) ||
+        (shutdown.signal.aborted && status !== 0 && status !== 130) ||
+        !(await waitForProviderGroup(pid, deadline ?? performance.now() + shutdownTimeout)))
+    ) {
+      throw AlchemyShutdownUnconfirmedError.make({
+        message: 'Could not confirm Alchemy stopped. The local deployment locks were retained.',
+      })
+    }
+  } finally {
+    listeners.abort()
+    child.unref()
+  }
+
+  checkInterrupted()
+
+  return status
+}
 
 const readSettings = (filePath: string, label: string, required = false) => {
   try {
@@ -297,12 +391,9 @@ const runAlchemy = async ({
         '/dev/null',
       ]
 
-  const result = spawnSync(execPath, ['--no-env-file', ...childArgs], {
-    env: childEnv,
-    stdio: 'inherit',
-  })
+  const status = await runProvider(['--no-env-file', ...childArgs], childEnv)
 
-  if (result.status !== 0) {
+  if (status !== 0) {
     throw new Error(
       'Alchemy did not finish. Inspect its result before retrying with the same stage.',
     )
@@ -363,6 +454,8 @@ const deploy = async ({
     trusted: expectedRevision !== undefined,
     githubToken,
   })
+
+  checkInterrupted()
 
   if (plan) {
     return
@@ -486,9 +579,17 @@ const main = async () => {
   })
 }
 
+process.on('SIGINT', interrupt)
+
+process.on('SIGTERM', interrupt)
+
 try {
   await main()
 } catch (error) {
   stderr.write(`${error instanceof Error ? error.message : 'Affect deployment failed.'}\n`)
-  process.exitCode = 1
+  const signal: unknown = shutdown.signal.reason
+  process.exitCode = isInterrupt(signal) ? interruptExitCodes[signal] : 1
+} finally {
+  process.off('SIGINT', interrupt)
+  process.off('SIGTERM', interrupt)
 }

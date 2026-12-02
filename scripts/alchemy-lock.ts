@@ -1,6 +1,13 @@
-import { Array } from 'effect'
+import { Array, Schema } from 'effect'
 import { mkdirSync, rmdirSync } from 'node:fs'
 import path from 'node:path'
+
+export class AlchemyShutdownUnconfirmedError extends Schema.TaggedError<
+  AlchemyShutdownUnconfirmedError,
+  { readonly brand: unique symbol }
+>()('AlchemyShutdownUnconfirmedError', { message: Schema.String }) {}
+
+const isShutdownUnconfirmed = Schema.is(AlchemyShutdownUnconfirmedError)
 
 export const withAlchemyLocks = async <A>({
   directory,
@@ -13,6 +20,7 @@ export const withAlchemyLocks = async <A>({
 }): Promise<A> => {
   mkdirSync(directory, { mode: 0o700, recursive: true })
   const acquired: string[] = []
+  let release = true
 
   try {
     // Fixed order means two callers never need to wait on each other.
@@ -36,9 +44,14 @@ export const withAlchemyLocks = async <A>({
     }
 
     return await run()
+  } catch (error) {
+    release = !isShutdownUnconfirmed(error)
+    throw error
   } finally {
-    for (const lock of Array.reverse(acquired)) {
-      rmdirSync(lock)
+    if (release) {
+      for (const lock of Array.reverse(acquired)) {
+        rmdirSync(lock)
+      }
     }
   }
 }

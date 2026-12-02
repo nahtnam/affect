@@ -1,5 +1,6 @@
 import { Array, Option, Schema, String } from 'effect'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import {
   copyFileSync,
   existsSync,
@@ -157,6 +158,7 @@ const fixture = ({
   }
 
   const mock = `#!/usr/bin/env bun
+import { spawn } from 'node:child_process'
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename } from 'node:path'
 const invocation = basename(process.argv[1])
@@ -205,6 +207,16 @@ if (invocation === 'git') {
   }
   if (args.includes('plan') && (args.includes('--yes') || process.env.CI !== 'true')) process.exit(5)
   if (existsSync('fail-apply')) process.exit(6)
+  if (existsSync('hold-provider')) {
+    spawn(process.execPath, ['--no-env-file', 'writer.ts'], { stdio: 'ignore' })
+    const stop = (signal) => {
+      writeFileSync('provider-interrupted', signal)
+      if (existsSync('abrupt-provider')) process.kill(process.pid, 'SIGKILL')
+      process.exit(130)
+    }
+    process.on('SIGINT', stop)
+    process.on('SIGTERM', stop)
+  }
   writeFileSync('alchemy-env.json', JSON.stringify({
     githubOwner: process.env.AFFECT_GITHUB_OWNER,
     cloudflareAccount: process.env.CLOUDFLARE_ACCOUNT_ID,
@@ -220,6 +232,22 @@ if (invocation === 'git') {
 
   mkdirSync(path.join(root, 'scripts'), { recursive: true })
 
+  copyFileSync(new URL('../package.json', import.meta.url), path.join(root, 'package.json'))
+
+  if (app === undefined) {
+    symlinkSync(launcher, path.join(root, 'scripts', 'alchemy-deploy.ts'))
+  }
+
+  writeFileSync(
+    path.join(root, 'writer.ts'),
+    `import { appendFileSync, existsSync } from 'node:fs'
+setInterval(() => {
+  if (existsSync('release-writer')) process.exit(0)
+  appendFileSync('writer-active', 'write\\n')
+}, 25)
+`,
+  )
+
   for (const file of [
     path.join(bin, 'git'),
     path.join(bin, 'gh'),
@@ -229,6 +257,16 @@ if (invocation === 'git') {
     writeFileSync(file, mock, { mode: 0o700 })
   }
 
+  const options = (env: NodeJS.ProcessEnv = {}) => ({
+    cwd: root,
+    env: {
+      HOME: home,
+      PATH: `${bin}:${processEnv['PATH']}`,
+      AFFECT_CONNECTION: connection,
+      ...env,
+    },
+  })
+
   return {
     root,
     config,
@@ -237,16 +275,20 @@ if (invocation === 'git') {
     observedEnv: () => readObservedEnv(readFileSync(observedEnv, 'utf-8')),
     run: (args: string[], env: NodeJS.ProcessEnv = {}) =>
       spawnSync('bun', ['--no-env-file', entry, ...args], {
-        cwd: root,
-        env: {
-          HOME: home,
-          PATH: `${bin}:${processEnv['PATH']}`,
-          AFFECT_CONNECTION: connection,
-          ...env,
-        },
+        ...options(env),
         encoding: 'utf-8',
         timeout: 10_000,
       }),
+    start: (args: string[], fromPackage = false) =>
+      spawn(
+        'bun',
+        ['--no-env-file', ...(fromPackage ? ['run', 'infra:deploy'] : [entry]), ...args],
+        {
+          ...options(),
+          detached: fromPackage,
+          stdio: 'ignore',
+        },
+      ),
   }
 }
 
@@ -535,7 +577,7 @@ describe('Alchemy launcher', () => {
     expect(current.calls()).toBe('')
   })
 
-  it('releases both local locks after an interrupted provider command and allows retry', () => {
+  it('releases both local locks after a provider failure and allows retry', () => {
     const current = fixture()
     const failure = path.join(current.root, 'fail-apply')
     writeFileSync(failure, '')
@@ -548,6 +590,88 @@ describe('Alchemy launcher', () => {
     expect(
       Option.getOrUndefined(String.match(/alchemy deploy --yes/gu)(current.calls())),
     ).toHaveLength(2)
+  })
+
+  it.each([
+    ['SIGINT', 130],
+    ['SIGTERM', 143],
+  ] as const)('retains both locks until the writer stops after %s', async (signal, exitCode) => {
+    const current = fixture()
+    const marker = (name: string) => path.join(current.root, name)
+    writeFileSync(marker('hold-provider'), '')
+    // Terminal Ctrl-C targets the foreground group, including the package wrapper.
+    const deployment = current.start(['pr-12'], true)
+    const exited = once(deployment, 'exit')
+
+    try {
+      await expect.poll(() => existsSync(marker('writer-active'))).toBe(true)
+
+      if (signal === 'SIGINT' && deployment.pid !== undefined) {
+        process.kill(-deployment.pid, signal)
+      } else {
+        deployment.kill(signal)
+      }
+
+      await expect.poll(() => existsSync(marker('provider-interrupted'))).toBe(true)
+
+      const contender = current.run(['pr-12'])
+      const locks = path.join(current.config, 'deploy-locks')
+      expect({
+        contenderStatus: contender.status,
+        lockError: String.includes('Another local Alchemy run holds')(contender.stderr),
+        lockCount: readdirSync(locks).length,
+        launcherStatus: deployment.exitCode,
+        providerReceived: readFileSync(marker('provider-interrupted'), 'utf-8'),
+      }).toStrictEqual({
+        contenderStatus: 1,
+        lockError: true,
+        lockCount: 2,
+        launcherStatus: null,
+        providerReceived: signal,
+      })
+
+      writeFileSync(marker('release-writer'), '')
+      await expect(exited).resolves.toStrictEqual([exitCode, null])
+
+      rmSync(marker('hold-provider'))
+      expect({ locks: readdirSync(locks), retry: current.run(['pr-12']).status }).toStrictEqual({
+        locks: [],
+        retry: 0,
+      })
+    } finally {
+      writeFileSync(marker('release-writer'), '')
+
+      if (deployment.exitCode === null && deployment.signalCode === null) {
+        deployment.kill('SIGKILL')
+      }
+
+      await exited
+    }
+  })
+
+  it('retains both locks when the provider terminates without completing shutdown', async () => {
+    const current = fixture()
+    const marker = (name: string) => path.join(current.root, name)
+    writeFileSync(marker('hold-provider'), '')
+    writeFileSync(marker('abrupt-provider'), '')
+    const deployment = current.start(['pr-12'])
+    const exited = once(deployment, 'exit')
+
+    try {
+      await expect.poll(() => existsSync(marker('writer-active'))).toBe(true)
+      deployment.kill('SIGTERM')
+      await expect(exited).resolves.toStrictEqual([143, null])
+      expect(readdirSync(path.join(current.config, 'deploy-locks'))).toHaveLength(2)
+      expect(current.run(['pr-12']).stderr).toContain('Another local Alchemy run holds')
+    } finally {
+      writeFileSync(marker('release-writer'), '')
+
+      if (deployment.exitCode === null && deployment.signalCode === null) {
+        deployment.kill('SIGKILL')
+      }
+
+      await exited
+    }
   })
 
   it('rejects another process in the same Convex team before any command', async () => {

@@ -1,6 +1,7 @@
 import * as Alchemist from 'alchemy/Alchemist'
 import { State } from 'alchemy/State'
-import { Effect, Layer, Logger } from 'effect'
+import { runMain } from 'alchemy/Util/PlatformServices'
+import { Cause, Effect, Layer, Logger } from 'effect'
 import { env, stderr, stdout } from 'node:process'
 
 const applyPreview = Effect.gen(function* applyPreview() {
@@ -41,16 +42,19 @@ const applyPreview = Effect.gen(function* applyPreview() {
   )
 })
 
-try {
-  await Effect.runPromise(
-    applyPreview.pipe(
-      Effect.provide(Layer.merge(Alchemist.layer(), Logger.layer([]))),
-      Effect.scoped,
+runMain(
+  applyPreview.pipe(
+    Effect.provide(Layer.merge(Alchemist.layer(), Logger.layer([]))),
+    Effect.scoped,
+    Effect.tapCause((cause) =>
+      Cause.hasInterruptsOnly(cause)
+        ? Effect.void
+        : Effect.sync(() => {
+            stderr.write(
+              'Trusted preview apply failed. Check the existing state store and provider target before retrying.\n',
+            )
+          }),
     ),
-  )
-} catch {
-  stderr.write(
-    'Trusted preview apply failed. Check the existing state store and provider target before retrying.\n',
-  )
-  process.exitCode = 1
-}
+  ),
+  { disableErrorReporting: true },
+)
