@@ -1,6 +1,14 @@
 import { Array, Schema, String } from 'effect'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { env } from 'node:process'
@@ -38,6 +46,7 @@ globalThis.fetch = async () => {
     `import { Resource, Stack } from 'alchemy'
 import { inMemoryState } from 'alchemy/State'
 import { Effect, Layer } from 'effect'
+import { spawnSync } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
 
 const record = (call) => appendFileSync('calls', call + '\\n')
@@ -81,6 +90,13 @@ export default Stack('preview-fixture', {
   if (process.env.AFFECT_NATIVE_DOTENV_SENTINEL !== undefined) {
     throw new Error('The native CLI loaded a repository dotenv file.')
   }
+  const child = spawnSync(process.execPath, [
+    '-e',
+    'if (process.env.AFFECT_NATIVE_DOTENV_SENTINEL !== undefined) process.exit(1)',
+  ])
+  if (child.status !== 0) {
+    throw new Error('A provider subprocess loaded a repository dotenv file.')
+  }
   record('evaluate stack')
   yield* Fixture('new', { version: 'new' })
   if (transition !== 'delete') yield* Fixture('existing', { version: 'new' })
@@ -116,6 +132,7 @@ console.log(JSON.stringify(plan.summary))
         HOME: root,
         PATH: env['PATH'],
         CI: 'true',
+        BUN_OPTIONS: '--no-env-file',
         ALCHEMY_STAGE: 'pr-12',
         ALCHEMY_TELEMETRY_DISABLED: '1',
         FIXTURE_TRANSITION: transition,
@@ -130,6 +147,11 @@ console.log(JSON.stringify(plan.summary))
       existsSync(calls) ? String.split(String.trim(readFileSync(calls, 'utf-8')), '\n') : [],
     run: (entry = engine) => run(['--preload', './offline.ts', entry]),
     runNativePlan: () => {
+      mkdirSync(path.join(root, '.alchemy'))
+      writeFileSync(
+        path.join(root, '.alchemy', 'version-check.json'),
+        `{"checkedAt":${Date.now()}}`,
+      )
       writeFileSync(path.join(root, '.env'), 'AFFECT_NATIVE_DOTENV_SENTINEL=unexpected\n')
 
       return run(['./node_modules/.bin/alchemy', 'plan', '--env-file', '/dev/null'])

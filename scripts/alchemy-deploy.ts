@@ -268,6 +268,8 @@ const runAlchemy = async ({
     USER: env['USER'],
     TMPDIR: env['TMPDIR'],
     ...appSettings,
+    // The Convex provider spawns Bun again for its installed CLI.
+    BUN_OPTIONS: '--no-env-file',
     ALCHEMY_STAGE: target.stage,
   }
 

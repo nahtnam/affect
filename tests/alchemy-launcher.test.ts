@@ -191,6 +191,7 @@ if (invocation === 'git') {
     console.log('true\\tProvisioned by Affect Alchemy')
   }
 } else {
+  if (process.env.BUN_OPTIONS !== '--no-env-file') process.exit(10)
   if (process.env.VITE_UNDECLARED || process.env.AFFECT_PREVIEW_DEPLOY_CONFIG ||
       process.env.AFFECT_PROJECT_NAME || process.env.AFFECT_ALCHEMY_STAGE || args.includes('--stage')) process.exit(2)
   if (process.env.ALCHEMY_STAGE === 'prod') {
