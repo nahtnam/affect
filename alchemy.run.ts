@@ -10,9 +10,18 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from 'effect/http'
 import { Array as Arr, Effect, Layer, Option, Redacted, Schema, String } from 'effect'
 
 import { alchemyBindings, readAlchemyEnv } from './scripts/alchemy-env'
-import { alchemyTarget, previewIngressIssue } from './scripts/alchemy-target'
+import {
+  alchemyTarget,
+  configuredAlchemyProject,
+  previewIngressIssue,
+} from './scripts/alchemy-target'
 
 const project = env['AFFECT_PROJECT_NAME']
+
+if (project !== configuredAlchemyProject()) {
+  throw new Error('The project slug must match app-config.ts.')
+}
+
 const target = alchemyTarget({ project, stage: env['AFFECT_ALCHEMY_STAGE'] ?? '', env })
 const settings = readAlchemyEnv({ env, target })
 
@@ -55,7 +64,7 @@ const managedEmail = Effect.gen(function* managedEmail() {
 
 const projectResource = Effect.gen(function* projectResource() {
   if (!target.production) {
-    return yield* Convex.Project(target.rehearsal ? 'RehearsalProject' : 'PreviewProject', {
+    return yield* Convex.Project('PreviewProject', {
       name: target.worker,
       deploymentType: 'dev',
     })
@@ -255,29 +264,19 @@ const previewAccess = Effect.gen(function* previewAccess() {
           require: emailRules.length === 0 ? [] : [membership],
         }
 
-  return yield* Cloudflare.Access.Application(
-    target.rehearsal ? 'RehearsalAccess' : 'PreviewAccess',
-    {
-      type: 'self_hosted',
-      domain: target.hostname,
-      allowedIdps: [idp.identityProviderId],
-      autoRedirectToIdentity: true,
-      policies: [{ decision: 'allow', ...policy }],
-    },
-  )
+  return yield* Cloudflare.Access.Application('PreviewAccess', {
+    type: 'self_hosted',
+    domain: target.hostname,
+    allowedIdps: [idp.identityProviderId],
+    autoRedirectToIdentity: true,
+    policies: [{ decision: 'allow', ...policy }],
+  })
 })
 
 const stackName = `affect-${target.accountId}-${target.teamId}-${String.toLowerCase(target.owner)}_${target.project}`
 
 const stackIdentity = () => {
   const account = { accountId: target.accountId }
-
-  if (target.rehearsal) {
-    return {
-      name: `${stackName}_rehearsal`,
-      state: { ...account, workerName: 'affect-rehearsal-state' },
-    }
-  }
 
   if (!target.production) {
     return {
@@ -300,7 +299,6 @@ const state = (() => {
   if (
     env['CI'] !== 'true' ||
     target.production ||
-    target.rehearsal ||
     target.routing.kind !== 'workers.dev' ||
     target.previewAccess.kind === 'public' ||
     String.trim(previewStateToken) === ''

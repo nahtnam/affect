@@ -21,8 +21,6 @@ const cloudflareId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/u))
 
 const stageName = Schema.String.check(Schema.isPattern(/^(?:prod|pr-[1-9][0-9]{0,8})$/u))
 
-const repositoryName = Schema.String.check(Schema.isPattern(/^(?!\.{1,2}$)[a-z\d._-]{1,100}$/iu))
-
 export const configuredAlchemyProject = () =>
   pipe(
     appName,
@@ -33,15 +31,13 @@ export const configuredAlchemyProject = () =>
   )
 
 export const alchemyInvocation = (args: readonly string[]) => {
-  const [first, second, extra] = args
-  const hasExplicitProject = second !== undefined
-  const stage = hasExplicitProject ? second : first
+  const [stage, extra] = args
 
   if (extra !== undefined || !Schema.is(stageName)(stage)) {
-    throw new Error('Usage: bun run infra:deploy [rehearsal-slug] <prod|pr-123>')
+    throw new Error('Usage: bun run infra:deploy <prod|pr-123>')
   }
 
-  return { project: hasExplicitProject ? first : configuredAlchemyProject(), stage }
+  return { project: configuredAlchemyProject(), stage }
 }
 
 export const alchemyPreviewEmails = (input: string | undefined) => {
@@ -142,39 +138,11 @@ export const alchemyTarget = ({
 
   const target = input.value
   const production = target.stage === 'prod'
-  const managedRepository = `${target.owner}/${target.project}`
-  const rehearsalRepository = env['AFFECT_REHEARSAL_REPOSITORY']
-  const rehearsal = rehearsalRepository !== undefined
-
-  if (rehearsal) {
-    const [owner, name, extra] = String.split(rehearsalRepository, '/')
-
-    if (
-      String.toLowerCase(owner) !== String.toLowerCase(target.owner) ||
-      !Schema.is(repositoryName)(name) ||
-      extra !== undefined
-    ) {
-      throw new Error(
-        'AFFECT_REHEARSAL_REPOSITORY must identify a repository under AFFECT_GITHUB_OWNER as owner/repo.',
-      )
-    }
-
-    if (
-      production ||
-      String.toLowerCase(name) === target.project ||
-      configuredAlchemyProject() === target.project
-    ) {
-      throw new Error(
-        'A rehearsal requires a preview stage and a slug distinct from the configured app and source repository.',
-      )
-    }
-  }
 
   const common = {
     ...target,
-    rehearsal,
     repositoryDescription: 'Provisioned by Affect Alchemy',
-    repository: rehearsalRepository ?? managedRepository,
+    repository: `${target.owner}/${target.project}`,
   }
 
   if (production) {

@@ -17,7 +17,6 @@ const configKeys = [
   'AFFECT_CLOUDFLARE_ZONE',
   'AFFECT_CLOUDFLARE_ZONE_ID',
   'AFFECT_CONVEX_TEAM_ID',
-  'AFFECT_REHEARSAL_REPOSITORY',
   'AFFECT_PREVIEW_HOST',
   'AFFECT_WORKERS_SUBDOMAIN',
   'AFFECT_PREVIEW_ACCESS',
@@ -129,10 +128,6 @@ const checkRepository = (target: ReturnType<typeof alchemyTarget>, revision: str
 
   if (!target.production) {
     verifyPreviewSource(target, revision, gh)
-
-    if (target.rehearsal) {
-      return { repositoryUrl, seedRepository: false, hasOrigin: true }
-    }
   }
 
   const gitHubApi = spawnSync(
@@ -199,7 +194,7 @@ const guardPreviewLane = ({
   target: ReturnType<typeof alchemyTarget>
   trusted: boolean
 }) => {
-  if (target.production || target.rehearsal) {
+  if (target.production) {
     return
   }
 
@@ -414,10 +409,6 @@ const readLocalDeployment = ({ args, isCI }: { args: string[]; isCI: boolean }) 
 
   const settings = selectSettings(configKeys, { ...connectionSettings, ...env })
   const target = alchemyTarget({ project, stage, env: settings })
-
-  if (!target.rehearsal && target.project !== configuredAlchemyProject()) {
-    throw new Error('The project slug must match app-config.ts outside a rehearsal.')
-  }
 
   const stageSettings = isCI
     ? {}

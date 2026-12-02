@@ -510,16 +510,13 @@ describe('Alchemy launcher', () => {
     },
   )
 
-  it('rejects a project typo before contacting GitHub', () => {
+  it('rejects an explicit project before contacting GitHub', () => {
     const current = fixture()
 
-    const result = current.run([differentProject, 'prod'], {
-      AFFECT_CLOUDFLARE_ZONE: 'example.test',
-      AFFECT_CLOUDFLARE_ZONE_ID: zoneId,
-    })
+    const result = current.run([configuredProject, 'pr-12'])
 
     expect(result.status).toBe(1)
-    expect(result.stderr).toContain('The project slug must match app-config.ts')
+    expect(result.stderr).toContain('Usage: bun run infra:deploy <prod|pr-123>')
     expect(current.calls()).toBe('')
   })
 

@@ -1,11 +1,6 @@
 import { String } from 'effect'
 import { describe, expect, it } from 'vitest'
-import {
-  alchemyPreviewEmails,
-  alchemyTarget,
-  configuredAlchemyProject,
-  previewIngressIssue,
-} from '../scripts/alchemy-target'
+import { alchemyPreviewEmails, alchemyTarget, previewIngressIssue } from '../scripts/alchemy-target'
 
 const baseSettings = {
   AFFECT_GITHUB_OWNER: 'example-org',
@@ -84,7 +79,6 @@ describe('Alchemy deployment target', () => {
   it('derives the production destinations from the project slug', () => {
     expect(alchemyTarget({ project: 'my-app', stage: 'prod', env: settings })).toMatchObject({
       production: true,
-      rehearsal: false,
       repository: 'example-org/my-app',
       worker: 'my-app',
       hostname: 'my-app.example.com',
@@ -112,7 +106,6 @@ describe('Alchemy deployment target', () => {
   it('defaults to workers.dev and Cloudflare Access even with an ambient zone', () => {
     expect(alchemyTarget({ project: 'my-app', stage: 'pr-123', env: settings })).toMatchObject({
       production: false,
-      rehearsal: false,
       repository: 'example-org/my-app',
       worker: 'my-app-pr-123',
       hostname: 'my-app-pr-123.example-account.workers.dev',
@@ -198,58 +191,6 @@ describe('Alchemy deployment target', () => {
         env: { ...settings, AFFECT_PREVIEW_HOST: 'example.com' },
       }),
     ).toThrow('AFFECT_PREVIEW_HOST')
-  })
-
-  it('binds a rehearsal to its source repository and derives resources from its own project slug', () => {
-    expect(
-      alchemyTarget({
-        project: 'my-app-rehearsal',
-        stage: 'pr-123',
-        env: {
-          ...baseSettings,
-          AFFECT_WORKERS_SUBDOMAIN: 'example-account',
-          AFFECT_REHEARSAL_REPOSITORY: 'Example-Org/My-App',
-        },
-      }),
-    ).toMatchObject({
-      production: false,
-      rehearsal: true,
-      repository: 'Example-Org/My-App',
-      worker: 'my-app-rehearsal-pr-123',
-      origin: 'https://my-app-rehearsal-pr-123.example-account.workers.dev',
-      previewAccess: { kind: 'cloudflare', emails: [] },
-    })
-  })
-
-  it.each([
-    { project: 'my-app-rehearsal', stage: 'prod' },
-    { project: 'my-app', stage: 'pr-123' },
-    { project: configuredAlchemyProject(), stage: 'pr-123' },
-  ])('rejects a rehearsal with $project at $stage', ({ project, stage }) => {
-    expect(() =>
-      alchemyTarget({
-        project,
-        stage,
-        env: { ...settings, AFFECT_REHEARSAL_REPOSITORY: 'example-org/My-App' },
-      }),
-    ).toThrow('A rehearsal requires a preview stage and a slug distinct')
-  })
-
-  it.each([
-    '',
-    'other-org/my-app',
-    'https://github.com/example-org/my-app',
-    'example-org/my-app/',
-    'example-org/..',
-    'example-org/my app',
-  ])('rejects an invalid or different-owner rehearsal repository %s', (repository) => {
-    expect(() =>
-      alchemyTarget({
-        project: 'my-app-rehearsal',
-        stage: 'pr-123',
-        env: { ...settings, AFFECT_REHEARSAL_REPOSITORY: repository },
-      }),
-    ).toThrow('AFFECT_REHEARSAL_REPOSITORY')
   })
 
   it.each(['../other', 'MixedCase', 'my-app-pr-123', String.repeat(41)('a')])(
