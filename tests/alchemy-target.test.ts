@@ -1,6 +1,11 @@
 import { String } from 'effect'
 import { describe, expect, it } from 'vitest'
-import { alchemyPreviewEmails, alchemyTarget, previewIngressIssue } from '../scripts/alchemy-target'
+import {
+  alchemyPreviewEmails,
+  alchemyTarget,
+  configuredAlchemyProject,
+  previewIngressIssue,
+} from '../scripts/alchemy-target'
 
 const baseSettings = {
   AFFECT_GITHUB_OWNER: 'example-org',
@@ -219,7 +224,7 @@ describe('Alchemy deployment target', () => {
   it.each([
     { project: 'my-app-rehearsal', stage: 'prod' },
     { project: 'my-app', stage: 'pr-123' },
-    { project: 'affect', stage: 'pr-123' },
+    { project: configuredAlchemyProject(), stage: 'pr-123' },
   ])('rejects a rehearsal with $project at $stage', ({ project, stage }) => {
     expect(() =>
       alchemyTarget({
