@@ -20,6 +20,7 @@ import { withAlchemyLocks } from '../scripts/alchemy-lock'
 import { configuredAlchemyProject } from '../scripts/alchemy-target'
 
 const launcher = fileURLToPath(new URL('../scripts/alchemy-deploy.ts', import.meta.url))
+const stack = fileURLToPath(new URL('../alchemy.run.ts', import.meta.url))
 const configuredProject = configuredAlchemyProject()
 const configuredRepository = `test-org/${configuredProject}`
 const differentProject = configuredProject === 'other' ? 'another' : 'other'
@@ -106,12 +107,14 @@ const fixture = ({
 } = {}) => {
   const root = scratchDirectory()
   const bin = path.join(root, 'bin')
+  const nativeAlchemy = path.join(root, 'node_modules', '.bin', 'alchemy')
   const { home, config, connection } = machine
   const calls = path.join(root, 'calls')
   const observedEnv = path.join(root, 'alchemy-env.json')
   const slug = app?.slug ?? configuredProject
   const stageDirectory = path.join(config, 'projects', slug)
   mkdirSync(bin)
+  mkdirSync(path.dirname(nativeAlchemy), { recursive: true })
   mkdirSync(stageDirectory, { recursive: true })
 
   const setStage = (stage: 'production' | 'preview', values: string[]) => {
@@ -124,8 +127,6 @@ const fixture = ({
     'AFFECT_PREVIEW_EMAIL_FROM=robot@example.test',
     'AFFECT_PREVIEW_EMAIL_TOKEN=fixture-mail-token',
   ])
-  writeFileSync(path.join(root, 'package.json'), '{"scripts":{"alchemy":"bun mock.ts"}}')
-
   let entry = launcher
 
   if (app !== undefined) {
@@ -145,8 +146,8 @@ const fixture = ({
     }
 
     symlinkSync(
-      fileURLToPath(new URL('../node_modules', import.meta.url)),
-      path.join(root, 'node_modules'),
+      fileURLToPath(new URL('../node_modules/effect', import.meta.url)),
+      path.join(root, 'node_modules', 'effect'),
     )
     writeFileSync(
       path.join(root, 'app-config.ts'),
@@ -190,8 +191,9 @@ if (invocation === 'git') {
     console.log('true\\tProvisioned by Affect Alchemy')
   }
 } else {
-  if (process.env.VITE_UNDECLARED || process.env.AFFECT_PREVIEW_DEPLOY_CONFIG) process.exit(2)
-  if (args.includes('prod')) {
+  if (process.env.VITE_UNDECLARED || process.env.AFFECT_PREVIEW_DEPLOY_CONFIG ||
+      process.env.AFFECT_PROJECT_NAME || process.env.AFFECT_ALCHEMY_STAGE || args.includes('--stage')) process.exit(2)
+  if (process.env.ALCHEMY_STAGE === 'prod') {
     if (process.env.GITHUB_TOKEN !== 'fixture-github-token') process.exit(3)
     if (process.env.AFFECT_PREVIEW_EMAIL_TOKEN) process.exit(4)
     appendFileSync('repo-provisioned', '')
@@ -207,8 +209,7 @@ if (invocation === 'git') {
     cloudflareAccount: process.env.CLOUDFLARE_ACCOUNT_ID,
     convexTeam: process.env.AFFECT_CONVEX_TEAM_ID,
     convexToken: process.env.CONVEX_ACCESS_TOKEN,
-    project: process.env.AFFECT_PROJECT_NAME,
-    stage: process.env.AFFECT_ALCHEMY_STAGE,
+    stage: process.env.ALCHEMY_STAGE,
     senderName: process.env.AFFECT_EMAIL_FROM_NAME,
     previewSender: process.env.AFFECT_PREVIEW_EMAIL_FROM,
     previewToken: process.env.AFFECT_PREVIEW_EMAIL_TOKEN,
@@ -221,7 +222,7 @@ if (invocation === 'git') {
   for (const file of [
     path.join(bin, 'git'),
     path.join(bin, 'gh'),
-    path.join(root, 'mock.ts'),
+    nativeAlchemy,
     path.join(root, 'scripts', 'alchemy-ci-apply.ts'),
   ]) {
     writeFileSync(file, mock, { mode: 0o700 })
@@ -255,6 +256,17 @@ describe('Alchemy launcher', () => {
     }
   })
 
+  it('rejects a stale project value when importing the stack directly', () => {
+    const result = spawnSync('bun', ['--no-env-file', stack], {
+      env: { PATH: processEnv['PATH'], AFFECT_PROJECT_NAME: differentProject },
+      encoding: 'utf-8',
+      timeout: 10_000,
+    })
+
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('The project slug must match app-config.ts.')
+  })
+
   it('validates the staged values before running Git or Alchemy', () => {
     const current = fixture()
     current.setStage('preview', ['AFFECT_POSTHOG_KEY=partial-value'])
@@ -269,19 +281,23 @@ describe('Alchemy launcher', () => {
 
   it('plans the configured project from reusable connection and stage files', () => {
     const current = fixture()
-    const result = current.run(['--plan', 'pr-12'], { VITE_UNDECLARED: 'private-fixture' })
+
+    const result = current.run(['--plan', 'pr-12'], {
+      VITE_UNDECLARED: 'private-fixture',
+      ALCHEMY_STAGE: 'prod',
+    })
 
     expect(result.status).toBe(0)
     expect(result.stdout).toContain(`GitHub ${configuredRepository}`)
     expect(String.split(current.calls(), '\n')).toStrictEqual(
       expect.arrayContaining([
         'git status --porcelain --untracked-files=all',
-        'mock.ts plan --stage pr-12 --env-file /dev/null',
+        'alchemy plan --env-file /dev/null',
       ]),
     )
     expect(current.calls()).not.toContain('push ')
     expect(current.observedEnv()).toMatchObject({
-      project: configuredProject,
+      stage: 'pr-12',
       previewSender: 'robot@example.test',
       previewToken: 'fixture-mail-token',
     })
@@ -297,7 +313,7 @@ describe('Alchemy launcher', () => {
 
     expect(result.status).toBe(1)
     expect(result.stderr).toContain('Could not resolve an existing Cloudflare bearer credential')
-    expect(current.calls()).not.toContain('mock.ts')
+    expect(current.calls()).not.toContain('alchemy plan')
   })
 
   it('routes an opted-in preview through CI while allowing local plans', () => {
@@ -308,12 +324,12 @@ describe('Alchemy launcher', () => {
 
     expect(blocked.status).toBe(1)
     expect(blocked.stderr).toContain('routes preview applies through trusted GitHub Actions')
-    expect(current.calls()).not.toContain('mock.ts')
+    expect(current.calls()).not.toContain('alchemy deploy')
 
     const plan = current.run(['--plan', 'pr-12'])
 
     expect(plan.status).toBe(0)
-    expect(current.calls()).toContain('mock.ts plan')
+    expect(current.calls()).toContain('alchemy plan')
   })
 
   it('blocks local preview apply if GitHub cannot verify the selected lane', () => {
@@ -324,7 +340,7 @@ describe('Alchemy launcher', () => {
 
     expect(result.status).toBe(1)
     expect(result.stderr).toContain('Could not verify the preview apply lane')
-    expect(current.calls()).not.toContain('mock.ts')
+    expect(current.calls()).not.toContain('alchemy deploy')
   })
 
   it('runs the reviewed private preview from one CI configuration without forwarding GitHub auth', () => {
@@ -463,7 +479,6 @@ describe('Alchemy launcher', () => {
           status: 0,
           env: {
             ...providerEnv,
-            project: app.slug,
             stage: 'prod',
             senderName: productionSender,
           },
@@ -482,7 +497,6 @@ describe('Alchemy launcher', () => {
           status: 0,
           env: {
             ...providerEnv,
-            project: app.slug,
             stage: 'pr-12',
             senderName: previewSender,
             previewSender: previewAddress,
@@ -531,7 +545,7 @@ describe('Alchemy launcher', () => {
     const retry = current.run(['pr-12'])
     expect(retry.status).toBe(0)
     expect(
-      Option.getOrUndefined(String.match(/mock\.ts deploy --stage pr-12 --yes/gu)(current.calls())),
+      Option.getOrUndefined(String.match(/alchemy deploy --yes/gu)(current.calls())),
     ).toHaveLength(2)
   })
 

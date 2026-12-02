@@ -16,13 +16,14 @@ import {
   previewIngressIssue,
 } from './scripts/alchemy-target'
 
-const project = env['AFFECT_PROJECT_NAME']
+const project = configuredAlchemyProject()
+const externalProject = env['AFFECT_PROJECT_NAME']
 
-if (project !== configuredAlchemyProject()) {
+if (externalProject !== undefined && externalProject !== project) {
   throw new Error('The project slug must match app-config.ts.')
 }
 
-const target = alchemyTarget({ project, stage: env['AFFECT_ALCHEMY_STAGE'] ?? '', env })
+const target = alchemyTarget({ project, stage: env['ALCHEMY_STAGE'] ?? '', env })
 const settings = readAlchemyEnv({ env, target })
 
 const accessToken = env['CONVEX_ACCESS_TOKEN']

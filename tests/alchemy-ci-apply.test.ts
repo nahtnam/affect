@@ -78,6 +78,9 @@ export default Stack('preview-fixture', {
   providers,
   state: inMemoryState({ 'preview-fixture': { 'pr-12': { existing } } }),
 }, Effect.gen(function* () {
+  if (process.env.AFFECT_NATIVE_DOTENV_SENTINEL !== undefined) {
+    throw new Error('The native CLI loaded a repository dotenv file.')
+  }
   record('evaluate stack')
   yield* Fixture('new', { version: 'new' })
   if (transition !== 'delete') yield* Fixture('existing', { version: 'new' })
@@ -104,24 +107,32 @@ console.log(JSON.stringify(plan.summary))
 
   const calls = path.join(root, 'calls')
 
+  const run = (args: string[]) => {
+    rmSync(calls, { force: true })
+
+    return spawnSync('bun', ['--no-env-file', ...args], {
+      cwd: root,
+      env: {
+        HOME: root,
+        PATH: env['PATH'],
+        CI: 'true',
+        ALCHEMY_STAGE: 'pr-12',
+        ALCHEMY_TELEMETRY_DISABLED: '1',
+        FIXTURE_TRANSITION: transition,
+      },
+      encoding: 'utf-8',
+      timeout: 10_000,
+    })
+  }
+
   return {
     calls: () =>
       existsSync(calls) ? String.split(String.trim(readFileSync(calls, 'utf-8')), '\n') : [],
-    run: (entry = engine) => {
-      rmSync(calls, { force: true })
+    run: (entry = engine) => run(['--preload', './offline.ts', entry]),
+    runNativePlan: () => {
+      writeFileSync(path.join(root, '.env'), 'AFFECT_NATIVE_DOTENV_SENTINEL=unexpected\n')
 
-      return spawnSync('bun', ['--no-env-file', '--preload', './offline.ts', entry], {
-        cwd: root,
-        env: {
-          HOME: root,
-          PATH: env['PATH'],
-          CI: 'true',
-          AFFECT_ALCHEMY_STAGE: 'pr-12',
-          FIXTURE_TRANSITION: transition,
-        },
-        encoding: 'utf-8',
-        timeout: 10_000,
-      })
+      return run(['./node_modules/.bin/alchemy', 'plan', '--env-file', '/dev/null'])
     },
   }
 }
@@ -131,6 +142,18 @@ describe('Alchemy trusted preview apply', () => {
     for (const instance of instances.splice(0)) {
       rmSync(instance, { force: true, recursive: true })
     }
+  })
+
+  it('resolves the native CLI stage without loading repository dotenv files', () => {
+    const current = fixture('safe')
+    const result = current.runNativePlan()
+
+    expect({ status: result.status, stderr: result.stderr }).toStrictEqual({
+      status: 0,
+      stderr: '',
+    })
+    expect(result.stdout).toContain('Plan · pr-12')
+    expect(current.calls()).toStrictEqual(['evaluate stack'])
   })
 
   it('applies a preview plan with a create and an update after evaluating the stack once', () => {

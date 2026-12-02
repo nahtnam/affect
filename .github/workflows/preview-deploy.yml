@@ -119,4 +119,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           STAGE: ${{ needs.validate.outputs.stage }}
           REVIEWED_SHA: ${{ needs.validate.outputs.sha }}
-        run: bun --no-env-file scripts/alchemy-deploy.ts --ci "$STAGE" "$REVIEWED_SHA"
+        run: bun --no-env-file run infra:deploy --ci "$STAGE" "$REVIEWED_SHA"

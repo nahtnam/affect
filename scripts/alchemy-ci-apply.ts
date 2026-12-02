@@ -4,7 +4,7 @@ import { Effect, Layer, Logger } from 'effect'
 import { env, stderr, stdout } from 'node:process'
 
 const applyPreview = Effect.gen(function* applyPreview() {
-  const stage = env['AFFECT_ALCHEMY_STAGE']
+  const stage = env['ALCHEMY_STAGE']
 
   if (env['CI'] !== 'true' || stage === undefined || !/^pr-[1-9][0-9]{0,8}$/u.test(stage)) {
     return yield* Effect.die(new Error('The CI engine only accepts a preview stage.'))

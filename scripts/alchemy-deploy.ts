@@ -261,8 +261,6 @@ const runAlchemy = async ({
   trusted: boolean
   githubToken: string | undefined
 }) => {
-  const { project, stage } = target
-
   const childEnv: NodeJS.ProcessEnv = {
     ...settings,
     PATH: env['PATH'],
@@ -270,8 +268,7 @@ const runAlchemy = async ({
     USER: env['USER'],
     TMPDIR: env['TMPDIR'],
     ...appSettings,
-    AFFECT_PROJECT_NAME: project,
-    AFFECT_ALCHEMY_STAGE: stage,
+    ALCHEMY_STAGE: target.stage,
   }
 
   if (target.production) {
@@ -290,11 +287,9 @@ const runAlchemy = async ({
   const childArgs = trusted
     ? ['scripts/alchemy-ci-apply.ts']
     : [
-        'run',
-        'alchemy',
+        // Avoid the CLI's Node-to-Bun relaunch, which reloads dotenv files.
+        './node_modules/.bin/alchemy',
         plan ? 'plan' : 'deploy',
-        '--stage',
-        stage,
         ...(plan ? [] : ['--yes']),
         '--env-file',
         '/dev/null',
