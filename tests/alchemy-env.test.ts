@@ -6,28 +6,19 @@ import { Effect, Redacted, Schema } from 'effect'
 import { describe, expect, expectTypeOf, it, vi } from 'vitest'
 import { alchemyBindings, alchemyEnvKeys, readAlchemyEnv } from '../scripts/alchemy-env'
 
-const production = { production: true, rehearsal: false, previewRecipients: [] }
+const production = { production: true, previewRecipients: [] }
 
 const preview = {
   production: false,
-  rehearsal: false,
   previewRecipients: ['reviewer@example.test'],
 }
 
 const publicPreview = { ...preview, previewRecipients: [] }
-const rehearsal = { ...publicPreview, rehearsal: true }
 
 const previewEmailEnv = {
   AFFECT_PREVIEW_EMAIL_FROM: 'preview+auth@example.test',
   AFFECT_PREVIEW_EMAIL_TOKEN: 'fixture-preview-token',
 }
-
-const rehearsalEmailEnv = {
-  AFFECT_REHEARSAL_EMAIL_FROM: 'rehearsal@example.test',
-  AFFECT_REHEARSAL_EMAIL_TOKEN: 'fixture-rehearsal-token',
-}
-
-const emailEnv = { ...previewEmailEnv, ...rehearsalEmailEnv }
 
 const productionEmail = {
   sender: 'auth@mail.example.test',
@@ -47,7 +38,7 @@ const urls = {
 }
 
 describe('Alchemy application inputs', () => {
-  it('disables email and skips real delivery credentials in ordinary public previews', () => {
+  it('disables email and skips delivery credentials in previews without recipients', () => {
     const settings = readAlchemyEnv({ env: previewEmailEnv, target: publicPreview })
     const { backendEnv } = alchemyBindings({ settings, outputs })
 
@@ -84,16 +75,12 @@ describe('Alchemy application inputs', () => {
       'AFFECT_PREVIEW_EMAIL_FROM',
       'AFFECT_PREVIEW_EMAIL_TOKEN',
     ])
-    expect(alchemyEnvKeys(rehearsal)).toStrictEqual([
-      ...common,
-      'AFFECT_REHEARSAL_EMAIL_FROM',
-      'AFFECT_REHEARSAL_EMAIL_TOKEN',
-    ])
+    expect(alchemyEnvKeys(publicPreview)).toStrictEqual(common)
   })
 
-  it('ignores both preview email families in production', () => {
+  it('ignores preview email credentials in production', () => {
     const settings = readAlchemyEnv({
-      env: { ...emailEnv, AFFECT_REHEARSAL_EMAIL_FROM: 'invalid', AFFECT_PREVIEW_EMAIL_TOKEN: '' },
+      env: { ...previewEmailEnv, AFFECT_PREVIEW_EMAIL_TOKEN: '' },
       target: production,
     })
 
@@ -104,21 +91,9 @@ describe('Alchemy application inputs', () => {
     })
   })
 
-  it.each([
-    {
-      mode: 'preview',
-      target: preview,
-      sender: previewEmailEnv.AFFECT_PREVIEW_EMAIL_FROM,
-      token: previewEmailEnv.AFFECT_PREVIEW_EMAIL_TOKEN,
-    },
-    {
-      mode: 'rehearsal',
-      target: rehearsal,
-      sender: rehearsalEmailEnv.AFFECT_REHEARSAL_EMAIL_FROM,
-      token: rehearsalEmailEnv.AFFECT_REHEARSAL_EMAIL_TOKEN,
-    },
-  ])('uses only the selected $mode email credentials', ({ target, sender, token }) => {
-    const settings = readAlchemyEnv({ env: emailEnv, target })
+  it('binds preview delivery credentials only to the backend', () => {
+    const { AFFECT_PREVIEW_EMAIL_FROM: sender, AFFECT_PREVIEW_EMAIL_TOKEN: token } = previewEmailEnv
+    const settings = readAlchemyEnv({ env: previewEmailEnv, target: preview })
     const { backendEnv, publicEnv } = alchemyBindings({ settings, outputs })
 
     expect({
@@ -136,44 +111,29 @@ describe('Alchemy application inputs', () => {
     })
   })
 
-  it('requires credentials from the active preview mode alone', () => {
-    expect(() => readAlchemyEnv({ env: rehearsalEmailEnv, target: preview })).toThrow(
-      'AFFECT_PREVIEW_EMAIL_FROM',
-    )
-    expect(() => readAlchemyEnv({ env: previewEmailEnv, target: rehearsal })).toThrow(
-      'AFFECT_REHEARSAL_EMAIL_FROM',
-    )
+  it('requires both delivery credentials for a preview with recipients', () => {
+    expect(() => readAlchemyEnv({ env: {}, target: preview })).toThrow('AFFECT_PREVIEW_EMAIL_FROM')
     expect(() =>
       readAlchemyEnv({
-        env: { ...emailEnv, AFFECT_PREVIEW_EMAIL_TOKEN: undefined },
+        env: { AFFECT_PREVIEW_EMAIL_FROM: previewEmailEnv.AFFECT_PREVIEW_EMAIL_FROM },
         target: preview,
       }),
     ).toThrow('AFFECT_PREVIEW_EMAIL_TOKEN')
-    expect(() =>
-      readAlchemyEnv({
-        env: { ...emailEnv, AFFECT_REHEARSAL_EMAIL_TOKEN: undefined },
-        target: rehearsal,
-      }),
-    ).toThrow('AFFECT_REHEARSAL_EMAIL_TOKEN')
-    expect(() =>
-      readAlchemyEnv({ env: emailEnv, target: { ...production, rehearsal: true } }),
-    ).toThrow('A rehearsal requires a preview target.')
   })
 
   it.each([
     { field: 'AFFECT_PREVIEW_EMAIL_FROM', value: 'fixture-name <auth@example.test>' },
     {
-      field: 'AFFECT_REHEARSAL_EMAIL_FROM',
+      field: 'AFFECT_PREVIEW_EMAIL_FROM',
       value: 'fixture-name@example..test',
-      target: rehearsal,
     },
     { field: 'AFFECT_PREVIEW_EMAIL_TOKEN', value: '   ' },
-    { field: 'AFFECT_REHEARSAL_EMAIL_TOKEN', value: 'fixture-token\r\n', target: rehearsal },
+    { field: 'AFFECT_PREVIEW_EMAIL_TOKEN', value: 'fixture-token\r\n' },
     { field: 'AFFECT_EMAIL_FROM_NAME', value: 'fixture-name\u2028' },
-  ])('rejects invalid $field with a value-free error', ({ field, value, target = preview }) => {
-    expect(() => readAlchemyEnv({ env: { ...emailEnv, [field]: value }, target })).toThrow(
-      new RegExp(`^${field} must be [^.]+\\.$`, 'u'),
-    )
+  ])('rejects invalid $field with a value-free error', ({ field, value }) => {
+    expect(() =>
+      readAlchemyEnv({ env: { ...previewEmailEnv, [field]: value }, target: preview }),
+    ).toThrow(new RegExp(`^${field} must be [^.]+\\.$`, 'u'))
   })
 
   it('requires the PostHog settings as a pair', () => {
@@ -245,7 +205,7 @@ describe('Alchemy application bindings', () => {
   })
 
   it('requires generated production email outputs', () => {
-    const settings = readAlchemyEnv({ env: emailEnv, target: production })
+    const settings = readAlchemyEnv({ env: previewEmailEnv, target: production })
 
     expect(() => alchemyBindings({ settings, outputs: { ...outputs, email: undefined } })).toThrow(
       'Production requires generated email bindings.',
@@ -255,7 +215,7 @@ describe('Alchemy application bindings', () => {
   it('copies only allowlisted settings to Vite, even with ambient credentials', () => {
     const settings = readAlchemyEnv({
       env: {
-        ...emailEnv,
+        ...previewEmailEnv,
         AFFECT_EMAIL_FROM_NAME: '  Affect Team  ',
         AFFECT_POSTHOG_HOST: 'https://Events.example.test:443/',
         AFFECT_POSTHOG_KEY: '  fixture-public-key  ',

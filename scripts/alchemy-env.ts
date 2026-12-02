@@ -50,42 +50,24 @@ const inputs = {
     schema: emailToken,
     requirement: 'be a nonblank Email Sending token without control characters',
   },
-  rehearsalSender: {
-    name: 'AFFECT_REHEARSAL_EMAIL_FROM',
-    schema: emailAddress,
-    requirement: 'be a full sender email address',
-  },
-  rehearsalToken: {
-    name: 'AFFECT_REHEARSAL_EMAIL_TOKEN',
-    schema: emailToken,
-    requirement: 'be a nonblank Email Sending token without control characters',
-  },
 } as const
 
 const sharedNames = [inputs.senderName.name, inputs.posthogHost.name, inputs.posthogKey.name]
 
 type EnvTarget = {
   production: boolean
-  rehearsal: boolean
   previewRecipients: readonly string[]
 }
 
 const needsPreviewEmail = (target: EnvTarget) =>
-  !target.production && (target.rehearsal || target.previewRecipients.length > 0)
-
-const stageEmailInputs = (target: { rehearsal: boolean }) =>
-  target.rehearsal
-    ? { sender: inputs.rehearsalSender, token: inputs.rehearsalToken }
-    : { sender: inputs.previewSender, token: inputs.previewToken }
+  !target.production && target.previewRecipients.length > 0
 
 export const alchemyEnvKeys = (target: EnvTarget) => {
   if (!needsPreviewEmail(target)) {
     return sharedNames
   }
 
-  const { sender, token: emailTokenInput } = stageEmailInputs(target)
-
-  return [...sharedNames, sender.name, emailTokenInput.name]
+  return [...sharedNames, inputs.previewSender.name, inputs.previewToken.name]
 }
 
 const readInput = <T>(
@@ -107,10 +89,6 @@ const readInput = <T>(
 }
 
 export const readAlchemyEnv = ({ env, target }: { env: NodeJS.ProcessEnv; target: EnvTarget }) => {
-  if (target.production && target.rehearsal) {
-    throw new Error('A rehearsal requires a preview target.')
-  }
-
   const { senderName, posthogHost, posthogKey } = inputs
   const hasPosthogHost = env[posthogHost.name] !== undefined
   const hasPosthogKey = env[posthogKey.name] !== undefined
@@ -130,10 +108,8 @@ export const readAlchemyEnv = ({ env, target }: { env: NodeJS.ProcessEnv; target
     return { ...common, production: true as const, email: undefined }
   }
 
-  const email = stageEmailInputs(target)
-
   const previewEmail = needsPreviewEmail(target)
-    ? { sender: readInput(env, email.sender), token: readInput(env, email.token) }
+    ? { sender: readInput(env, inputs.previewSender), token: readInput(env, inputs.previewToken) }
     : { sender: '', token: Redacted.make('') }
 
   return {

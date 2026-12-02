@@ -17,8 +17,12 @@ import { env as processEnv } from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { withAlchemyLocks } from '../scripts/alchemy-lock'
+import { configuredAlchemyProject } from '../scripts/alchemy-target'
 
 const launcher = fileURLToPath(new URL('../scripts/alchemy-deploy.ts', import.meta.url))
+const configuredProject = configuredAlchemyProject()
+const configuredRepository = `test-org/${configuredProject}`
+const differentProject = configuredProject === 'other' ? 'another' : 'other'
 const revision = String.repeat(40)('a')
 const accountId = String.repeat(32)('b')
 const zoneId = String.repeat(32)('c')
@@ -28,7 +32,7 @@ const trustedEnv = {
   GITHUB_ACTIONS: 'true',
   GITHUB_REF: 'refs/heads/main',
   GITHUB_REF_PROTECTED: 'true',
-  GITHUB_REPOSITORY: 'test-org/affect',
+  GITHUB_REPOSITORY: configuredRepository,
 }
 
 const previewConfig = {
@@ -105,7 +109,7 @@ const fixture = ({
   const { home, config, connection } = machine
   const calls = path.join(root, 'calls')
   const observedEnv = path.join(root, 'alchemy-env.json')
-  const slug = app?.slug ?? 'affect'
+  const slug = app?.slug ?? configuredProject
   const stageDirectory = path.join(config, 'projects', slug)
   mkdirSync(bin)
   mkdirSync(stageDirectory, { recursive: true })
@@ -268,7 +272,7 @@ describe('Alchemy launcher', () => {
     const result = current.run(['--plan', 'pr-12'], { VITE_UNDECLARED: 'private-fixture' })
 
     expect(result.status).toBe(0)
-    expect(result.stdout).toContain('GitHub test-org/affect')
+    expect(result.stdout).toContain(`GitHub ${configuredRepository}`)
     expect(String.split(current.calls(), '\n')).toStrictEqual(
       expect.arrayContaining([
         'git status --porcelain --untracked-files=all',
@@ -277,6 +281,7 @@ describe('Alchemy launcher', () => {
     )
     expect(current.calls()).not.toContain('push ')
     expect(current.observedEnv()).toMatchObject({
+      project: configuredProject,
       previewSender: 'robot@example.test',
       previewToken: 'fixture-mail-token',
     })
@@ -363,7 +368,7 @@ describe('Alchemy launcher', () => {
   it.each([
     ['an unprotected ref', { GITHUB_REF_PROTECTED: 'false' }, {}],
     ['a non-main ref', { GITHUB_REF: 'refs/heads/topic' }, {}],
-    ['a different repo', { GITHUB_REPOSITORY: 'test-org/other' }, {}],
+    ['a different repo', { GITHUB_REPOSITORY: `test-org/${differentProject}` }, {}],
     ['public access', {}, { AFFECT_PREVIEW_ACCESS: 'public' }],
     ['a missing state bearer', {}, { AFFECT_PREVIEW_STATE_TOKEN: '' }],
     ['a custom hostname', {}, { AFFECT_PREVIEW_HOST: 'custom' }],
@@ -508,7 +513,7 @@ describe('Alchemy launcher', () => {
   it('rejects a project typo before contacting GitHub', () => {
     const current = fixture()
 
-    const result = current.run(['afect', 'prod'], {
+    const result = current.run([differentProject, 'prod'], {
       AFFECT_CLOUDFLARE_ZONE: 'example.test',
       AFFECT_CLOUDFLARE_ZONE_ID: zoneId,
     })
@@ -561,12 +566,14 @@ describe('Alchemy launcher', () => {
 
     const retry = current.run(['prod'])
     expect(retry.status).toBe(0)
-    expect(current.calls()).toContain('ls-remote https://github.com/test-org/affect.git')
+    expect(current.calls()).toContain(`ls-remote https://github.com/${configuredRepository}.git`)
     expect(
       Option.getOrUndefined(
         String.match(/push --force-with-lease=refs\/heads\/main:/gu)(current.calls()),
       ),
     ).toHaveLength(2)
-    expect(current.calls()).toContain('remote add origin https://github.com/test-org/affect.git')
+    expect(current.calls()).toContain(
+      `remote add origin https://github.com/${configuredRepository}.git`,
+    )
   })
 })

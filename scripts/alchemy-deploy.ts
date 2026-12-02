@@ -412,8 +412,7 @@ const readLocalDeployment = ({ args, isCI }: { args: string[]; isCI: boolean }) 
         connection !== 'default',
       )
 
-  const legacy = isCI ? {} : readSettings('.env.alchemy.local', 'local deployment')
-  const settings = selectSettings(configKeys, { ...connectionSettings, ...env, ...legacy })
+  const settings = selectSettings(configKeys, { ...connectionSettings, ...env })
   const target = alchemyTarget({ project, stage, env: settings })
 
   if (!target.rehearsal && target.project !== configuredAlchemyProject()) {
@@ -434,7 +433,6 @@ const readLocalDeployment = ({ args, isCI }: { args: string[]; isCI: boolean }) 
 
   const appSettings = selectSettings(alchemyEnvKeys(target), {
     ...env,
-    ...legacy,
     ...stageSettings,
   })
 
