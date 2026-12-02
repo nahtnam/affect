@@ -16,6 +16,7 @@ import type * as env from "../env.js";
 import type * as envDefinition from "../envDefinition.js";
 import type * as http from "../http.js";
 import type * as lib_localDevelopment from "../lib/localDevelopment.js";
+import type * as lib_previewEmailAddress from "../lib/previewEmailAddress.js";
 import type * as migrations from "../migrations.js";
 import type * as seed from "../seed.js";
 import type * as tracing from "../tracing.js";
@@ -36,6 +37,7 @@ declare const fullApi: ApiFromModules<{
   envDefinition: typeof envDefinition;
   http: typeof http;
   "lib/localDevelopment": typeof lib_localDevelopment;
+  "lib/previewEmailAddress": typeof lib_previewEmailAddress;
   migrations: typeof migrations;
   seed: typeof seed;
   tracing: typeof tracing;

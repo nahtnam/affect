@@ -39,6 +39,32 @@ export default defineConfig({
   },
   overrides: [
     {
+      // Infrastructure launcher and fixtures coordinate native processes and filesystem locks.
+      files: [
+        'scripts/alchemy-deploy.ts',
+        'scripts/alchemy-lock.ts',
+        'tests/alchemy-ci-apply.test.ts',
+        'tests/alchemy-launcher.test.ts',
+      ],
+      rules: {
+        'effecttsgo/node-builtin-import': 'off',
+      },
+    },
+    {
+      // The executable awaits native provider authentication before launching Alchemy.
+      files: ['scripts/alchemy-deploy.ts', 'scripts/alchemy-lock.ts'],
+      rules: {
+        'effecttsgo/async-function': 'off',
+      },
+    },
+    {
+      // These provider subprocess entry points own their short-lived Alchemy layers.
+      files: ['scripts/alchemy-ci-apply.ts', 'scripts/alchemy-plan-credential.ts'],
+      rules: {
+        'effecttsgo/strict-effect-provide': 'off',
+      },
+    },
+    {
       // The local launcher filters the process environment and polls its child sequentially.
       files: ['scripts/local.ts'],
       rules: {
