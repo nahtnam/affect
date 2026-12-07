@@ -16,6 +16,7 @@ export type OrgTarget = {
   repositoryId: number
   stage: string
   sha: string
+  mainSha: string
   project: string
   domain: string
 }
@@ -410,6 +411,7 @@ export const discoverOrgTargets = async (
       repositoryId: repository.id,
       project,
       domain,
+      mainSha,
     }
 
     if (await passedPush(github, identity.repository, mainSha)) {
@@ -506,7 +508,11 @@ const verifiedRepository = async (source: OrgSource, target: OrgTarget) => {
 
   const app = await readApp(github, repository)
 
-  if (app?.project !== target.project || app.domain !== target.domain) {
+  if (
+    app?.project !== target.project ||
+    app.domain !== target.domain ||
+    app.mainSha !== target.mainSha
+  ) {
     throw ineligible
   }
 

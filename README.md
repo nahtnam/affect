@@ -17,7 +17,7 @@ Page routes live under `apps/web/src/routes`. The pathless layouts group `/app` 
 
 Set up one **private deployment repository** in your GitHub namespace from this template. Keep write access to that repository limited to the people you trust with deployment credentials. This works for an organization or a personal namespace and uses an ordinary scheduled workflow, with no GitHub environment setup per app.
 
-- In the controller repository, set the Actions variables `AFFECT_DEPLOY_CONTROLLER` to its exact `OWNER/REPO` and `CLOUDFLARE_ACCOUNT_ID` to the selected account. In that account, enable workers.dev and set up Cloudflare Access with its Cloudflare account identity provider. Production domains must already belong to an active zone in the selected account.
+- In the controller repository, set the Actions variables `AFFECT_DEPLOY_CONTROLLER` to its exact `OWNER/REPO` and `CLOUDFLARE_ACCOUNT_ID` to the selected account. Enable workers.dev and Cloudflare Access there. The default preview policy admits Cloudflare account members through the Cloudflare account identity provider. When the account uses the one-time-PIN provider instead, set the controller’s `AFFECT_ACCESS_EMAILS` secret once to a comma-separated list of approved addresses. Cloudflare handles those PINs. Affect preview mail stays off. Production domains must already belong to an active zone in the selected account.
 - Set the controller’s Actions secrets once. `DEPLOY_GITHUB_TOKEN` needs access to the namespace’s private app repositories, including future ones, with Contents, Pull requests, and Actions read and Administration and Deployments write. `CLOUDFLARE_API_TOKEN` needs Workers and state-store provisioning, zone and DNS access, Access application and policy management, and Email Sending and account token creation for production. `CONVEX_ACCESS_TOKEN` is a team token for the designated team. The controller discovers that team and each app’s zone and deployment URLs. For a personal namespace, authenticate to GitHub as the namespace owner.
 
 On each new Patchworks clone, set `appName` and `appDomain` in `app-config.ts`. Use the kebab-case name as the repository name and an unused hostname in the Cloudflare account. Commit the changes on `main`, then create the empty private remote and push:
@@ -32,7 +32,15 @@ GitHub Deployments records successful site URLs. The controller sets squash-only
 
 Production provisions its own email sender. Cloudflare's Workers Free plan limits sending to verified recipients. Each PR gets a separate Convex project and a Cloudflare Access-protected URL with external app email disabled. Convex preview deployments expire according to the team plan. Closing a PR stops future controller deploys and leaves its Worker, Access application, and Convex project in place. For sign-in and email capture during development, use [the keyless local setup](#run-locally-without-secrets). Never give an app repository the controller secrets. A production backend has an email-sending token for its Cloudflare account, so choose the account boundary based on who can maintain those backends. [Cloudflare Email Service](https://developers.cloudflare.com/email-service/) · [Convex deployment types](https://docs.convex.dev/production/multiple-deployments)
 
-Optional app settings such as `AFFECT_EMAIL_FROM_NAME` and the paired PostHog settings go in `.affect/production.env` or `.affect/preview.env`. Declare new settings in the typed environment contract and bind each intended consumer there. Workflow YAML stays the same. Treat committed stage files as application configuration and keep secret values in their server-side provider. `AFFECT_` names identify the boilerplate’s configuration, independent of the app name.
+Optional public app settings such as `AFFECT_EMAIL_FROM_NAME` and the paired PostHog settings go in `.affect/production.env` or `.affect/preview.env`. For an optional app-owned secret, commit its binding declaration in `.affect/env.json` on `main`:
+
+```json
+{
+  "APP_SERVICE_KEY": { "consumers": ["convex", "worker"], "stages": ["production"] }
+}
+```
+
+In the controller’s `AFFECT_APP_SECRETS` repository secret, use the app’s numeric GitHub repository ID (`gh api repos/OWNER/app-slug --jq .id`), then `production` or `preview`, then the `APP_` key. For example, `{"123":{"production":{"APP_SERVICE_KEY":"value"}}}`. Keep preview values scoped to tests. They are shared by that app’s PR stages. The controller requires the declared value for its stage before applying and writes it only to the named server runtimes. For Convex, declare a matching native environment variable. Use an optional validator if the key is absent from some stages. Rotate the value in the controller secret. The next run reconciles the affected stages even when the commit SHA is unchanged. Workflow YAML stays the same. `AFFECT_` identifies boilerplate settings and `APP_` identifies app-owned runtime bindings.
 
 ### Encrypted hosted profiles
 

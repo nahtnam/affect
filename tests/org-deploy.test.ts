@@ -1,6 +1,7 @@
-import { Schema, String } from 'effect'
+import { Array, Schema, String } from 'effect'
 import { describe, expect, it, vi } from 'vitest'
 import { reconcileOrgDeployments } from '../scripts/org-deploy'
+import { readOrgSecretStore } from '../scripts/org-env'
 import type { OrgGitHub } from '../scripts/org-source'
 
 const owner = { id: 1, login: 'owner', type: 'Organization' }
@@ -12,7 +13,9 @@ const fork = String.repeat(40)('3')
 const tree = String.repeat(40)('4')
 const blob = String.repeat(40)('5')
 
-const fixture = (domain = 'sample.example.com') => {
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown))
+
+const fixture = (domain = 'sample.example.com', declarations?: string) => {
   const repo = {
     id: 22,
     name: 'sample-app',
@@ -33,6 +36,7 @@ const fixture = (domain = 'sample.example.com') => {
   }
 
   const base = `repos/${repo.full_name}`
+  const manifest = `${base}/contents/.affect/env.json?ref=${main}`
   const actor = { id: 14 }
   const contents = `export const appName = 'Sample app'\nexport const appDomain = '${domain}'\n`
   const size = Buffer.byteLength(contents)
@@ -81,6 +85,17 @@ const fixture = (domain = 'sample.example.com') => {
     )
   }
 
+  if (declarations !== undefined) {
+    const bytes = Buffer.from(declarations)
+
+    responses.set(manifest, {
+      type: 'file',
+      size: bytes.length,
+      encoding: 'base64',
+      content: bytes.toString('base64'),
+    })
+  }
+
   const github = vi.fn<OrgGitHub>((endpoint, method, data) => {
     if (method === 'POST' && endpoint === `${base}/deployments`) {
       const sha = data?.['ref']
@@ -90,7 +105,12 @@ const fixture = (domain = 'sample.example.com') => {
         return Promise.reject(new Error('Invalid fixture deployment'))
       }
 
-      const deployed = { sha, creator: actor, id: sha === main ? 15 : 16 }
+      const deployed = {
+        sha,
+        creator: actor,
+        id: sha === main ? 15 : 16,
+        payload: data?.['payload'],
+      }
 
       responses.set(`${base}/deployments?sha=${sha}&environment=${environment}&per_page=10`, [
         deployed,
@@ -106,6 +126,10 @@ const fixture = (domain = 'sample.example.com') => {
     }
 
     if (!responses.has(endpoint)) {
+      if (endpoint === manifest) {
+        return Promise.reject(Object.assign(new Error('Manifest absent'), { status: 404 }))
+      }
+
       return Promise.reject(new Error(`Unexpected GitHub fixture request: ${endpoint}`))
     }
 
@@ -156,6 +180,9 @@ const fixture = (domain = 'sample.example.com') => {
     accountId: account,
     cloudflareToken: 'fixture-cf',
     convexToken: 'fixture-convex',
+    fingerprintKey: 'fixture-hmac',
+    appSecrets: readOrgSecretStore(undefined),
+    accessEmails: '',
   }
 
   const dependencies = {
@@ -169,6 +196,7 @@ const fixture = (domain = 'sample.example.com') => {
     github,
     deploy,
     cloudflare,
+    settings,
     reconcile: (canStart?: () => boolean) =>
       reconcileOrgDeployments(source, settings, dependencies, canStart),
   }
@@ -187,6 +215,7 @@ describe(reconcileOrgDeployments, () => {
       repositoryId: 22,
       stage: 'prod',
       sha: main,
+      mainSha: main,
       project: 'sample-app',
       domain: 'sample.example.com',
     })
@@ -224,6 +253,68 @@ describe(reconcileOrgDeployments, () => {
     await reconcile()
 
     expect(cloudflare).not.toHaveBeenCalled()
+  })
+
+  it('reconciles a rotated production value at the same SHA without reaching the preview', async () => {
+    const { reconcile, deploy, settings, github } = fixture(
+      'sample.example.com',
+      '{"APP_PAYMENT":{"stages":["production"],"consumers":["convex","worker"]}}',
+    )
+
+    settings.appSecrets = readOrgSecretStore(
+      '{"22":{"production":{"APP_PAYMENT":"fixture-first"}}}',
+    )
+    await reconcile()
+    deploy.mockClear()
+
+    settings.appSecrets = readOrgSecretStore('{"22":{"production":{"APP_PAYMENT":"fixture-next"}}}')
+    await reconcile()
+
+    const [target, stageEnv, bindings] = deploy.mock.calls[0] ?? []
+
+    const receipts = Array.filter<Parameters<OrgGitHub>>(([, method]) => method === 'POST')(
+      github.mock.calls,
+    )
+
+    expect({ target, stageEnv: stageEnv?.['APP_PAYMENT'], bindings }).toMatchObject({
+      target: { sha: main, stage: 'prod' },
+      stageEnv: undefined,
+      bindings: {
+        convex: { APP_PAYMENT: 'fixture-next' },
+        worker: { APP_PAYMENT: 'fixture-next' },
+      },
+    })
+    expect(encodeJson(receipts)).not.toMatch(/fixture-(?:first|next)/u)
+
+    await reconcile()
+    expect(deploy).toHaveBeenCalledOnce()
+  })
+
+  it('refuses to apply a stage with a missing declared value', async () => {
+    const { reconcile, deploy, cloudflare } = fixture(
+      'sample.example.com',
+      '{"APP_PAYMENT":{"stages":["production","preview"],"consumers":["convex"]}}',
+    )
+
+    await expect(reconcile()).rejects.toThrow('2 deployment(s) need attention')
+    expect(deploy).not.toHaveBeenCalled()
+    expect(cloudflare).not.toHaveBeenCalled()
+  })
+
+  it('routes the controller PIN allowlist only to the preview Access policy', async () => {
+    const { reconcile, deploy, settings } = fixture()
+
+    settings.accessEmails = 'preview@example.test'
+    await reconcile()
+
+    const [production, previewDeploy] = deploy.mock.calls
+
+    expect(production?.[1]).not.toHaveProperty('AFFECT_PREVIEW_EMAILS')
+    expect(previewDeploy?.[1]).toMatchObject({
+      AFFECT_PREVIEW_ACCESS: 'email',
+      AFFECT_PREVIEW_EMAILS: 'preview@example.test',
+    })
+    expect(previewDeploy?.[1]).not.toHaveProperty('AFFECT_PREVIEW_EMAIL_TOKEN')
   })
 
   it('waits for the next run when the controller is too close to its time limit', async () => {

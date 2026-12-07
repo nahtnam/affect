@@ -82,6 +82,15 @@ export default defineConfig({
       },
     },
     {
+      // The controller validates secret inputs synchronously and uses Node's HMAC implementation.
+      files: ['scripts/org-env.ts'],
+      rules: {
+        'effecttsgo/node-builtin-import': 'off',
+        'effecttsgo/missing-pipeable-signature': 'off',
+        'effecttsgo/extends-native-error': 'off',
+      },
+    },
+    {
       // The executable awaits native provider authentication before launching Alchemy.
       files: ['scripts/alchemy-deploy.ts', 'scripts/alchemy-lock.ts'],
       rules: {

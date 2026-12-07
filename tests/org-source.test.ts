@@ -62,6 +62,7 @@ const prodTarget: OrgTarget = {
   repositoryId: repo.id,
   stage: 'prod',
   sha: mainSha,
+  mainSha,
   project: 'sample-app',
   domain: 'sample.example.com',
 }

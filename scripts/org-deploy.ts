@@ -6,7 +6,16 @@ import { env, execPath, stderr, stdout } from 'node:process'
 import { parseEnv } from 'node:util'
 import { Array, Option, Record, Schema, String } from 'effect'
 import { alchemyEnvKeys } from './alchemy-env'
-import { alchemyTarget } from './alchemy-target'
+import { alchemyPreviewEmails, alchemyTarget } from './alchemy-target'
+import {
+  OrgEnvError,
+  bindingFingerprint,
+  maxOrgDeclarationBytes,
+  readOrgDeclarations,
+  readOrgSecretStore,
+  selectOrgBindings,
+} from './org-env'
+import type { OrgBindings } from './org-env'
 import { configureOrgRepository, discoverOrgTargets, verifyOrgTarget } from './org-source'
 import type { OrgSource, OrgTarget } from './org-source'
 
@@ -92,7 +101,20 @@ const Deployment = Schema.Struct({
   id: Schema.Int,
   sha: Schema.String,
   creator: Schema.Struct({ id: Schema.Int }),
+  payload: Schema.optionalKey(Schema.Unknown),
 })
+
+const DeploymentConfig = Schema.Struct({ configuration: Schema.String })
+const isOrgEnvError = Schema.is(OrgEnvError)
+
+const Contents = Schema.Struct({
+  type: Schema.Literal('file'),
+  encoding: Schema.Literal('base64'),
+  size: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: maxOrgDeclarationBytes })),
+  content: Schema.String,
+})
+
+const NotFound = Schema.Struct({ status: Schema.Literal(404) })
 
 const DeploymentStatus = Schema.Struct({
   state: Schema.String,
@@ -103,12 +125,15 @@ type ProviderSettings = {
   accountId: string
   cloudflareToken: string
   convexToken: string
+  appSecrets?: ReturnType<typeof readOrgSecretStore>
+  fingerprintKey?: string
+  accessEmails?: string
 }
 
 type Dependencies = {
   cloudflare: (endpoint: string) => Promise<unknown>
   convex: (endpoint: string) => Promise<unknown>
-  deploy: (target: OrgTarget, settings: NodeJS.ProcessEnv) => Promise<void>
+  deploy: (target: OrgTarget, settings: NodeJS.ProcessEnv, bindings: OrgBindings) => Promise<void>
   notice: (message: string) => void
 }
 
@@ -227,7 +252,12 @@ const verifyDomain = async (
 
 const environmentName = (target: OrgTarget) => `affect-${target.stage}`
 
-const deploymentId = async (source: OrgSource, target: OrgTarget, actorId: number) => {
+const currentDeployment = async (
+  source: OrgSource,
+  target: OrgTarget,
+  actorId: number,
+  configuration: string | undefined,
+) => {
   const base = `repos/${target.repository}/deployments`
 
   const existing = only(
@@ -244,7 +274,15 @@ const deploymentId = async (source: OrgSource, target: OrgTarget, actorId: numbe
   )
 
   if (Option.isNone(newest)) {
-    return null
+    return false
+  }
+
+  const previous = Schema.decodeUnknownOption(
+    Schema.Union([DeploymentConfig, Schema.fromJsonString(DeploymentConfig)]),
+  )(newest.value.payload)
+
+  if ((Option.isSome(previous) ? previous.value.configuration : undefined) !== configuration) {
+    return false
   }
 
   const statuses = only(
@@ -254,8 +292,68 @@ const deploymentId = async (source: OrgSource, target: OrgTarget, actorId: numbe
   )
 
   return statuses[0]?.creator.id === actorId && statuses[0].state === 'success'
-    ? newest.value.id
-    : null
+}
+
+const readDeclarations = async (source: OrgSource, target: OrgTarget) => {
+  const endpoint = `repos/${target.repository}/contents/.affect/env.json?ref=${target.mainSha}`
+
+  try {
+    const file = only(
+      Contents,
+      await source.github(endpoint),
+      '.affect/env.json must be a small JSON file on main.',
+    )
+
+    const encoded = String.replaceAll(/[\r\n]/gu, '')(file.content)
+    const decoded = Buffer.from(encoded, 'base64')
+    const raw = decoded.toString('utf-8')
+
+    if (
+      decoded.length !== file.size ||
+      decoded.toString('base64') !== encoded ||
+      !decoded.equals(Buffer.from(raw))
+    ) {
+      throw new Error('GitHub could not confirm .affect/env.json content.')
+    }
+
+    return readOrgDeclarations(raw)
+  } catch (error) {
+    if (Schema.is(NotFound)(error)) {
+      return readOrgDeclarations(undefined)
+    }
+
+    throw error
+  }
+}
+
+const configuredStage = (
+  target: OrgTarget,
+  settings: ProviderSettings,
+  declarations: ReturnType<typeof readOrgDeclarations>,
+  secretStore: ReturnType<typeof readOrgSecretStore>,
+) => {
+  const production = target.stage === 'prod'
+  const inputEmails = production ? '' : String.trim(settings.accessEmails ?? '')
+
+  const accessEmails =
+    inputEmails === '' ? undefined : Array.join(alchemyPreviewEmails(inputEmails), ',')
+
+  const bindings = selectOrgBindings({
+    repositoryId: target.repositoryId,
+    stage: target.stage,
+    declarations,
+    secretStore,
+  })
+
+  // Scope the opaque receipt to one app and stage, even for identical values.
+  const fingerprintKey =
+    settings.fingerprintKey === undefined
+      ? undefined
+      : `${settings.fingerprintKey}:${target.repositoryId}:${target.stage}`
+
+  const configuration = bindingFingerprint(bindings, fingerprintKey, accessEmails)
+
+  return { production, accessEmails, bindings, configuration }
 }
 
 export const reconcileOrgDeployments = async (
@@ -278,6 +376,8 @@ export const reconcileOrgDeployments = async (
 
   let shared: Awaited<ReturnType<typeof providerSettings>> | undefined
   let failures = 0
+  const declarationsByRepo = new Map<number, ReturnType<typeof readOrgDeclarations>>()
+  const secretStore = settings.appSecrets ?? readOrgSecretStore(undefined)
 
   for (const target of targets) {
     if (!canStart()) {
@@ -288,7 +388,19 @@ export const reconcileOrgDeployments = async (
     const label = `${target.repository} ${target.stage} ${target.sha}`
 
     try {
-      if ((await deploymentId(source, target, actor.id)) !== null) {
+      const declarations =
+        declarationsByRepo.get(target.repositoryId) ?? (await readDeclarations(source, target))
+
+      declarationsByRepo.set(target.repositoryId, declarations)
+
+      const { production, accessEmails, bindings, configuration } = configuredStage(
+        target,
+        settings,
+        declarations,
+        secretStore,
+      )
+
+      if (await currentDeployment(source, target, actor.id, configuration)) {
         continue
       }
 
@@ -296,15 +408,19 @@ export const reconcileOrgDeployments = async (
 
       const zone = await findZone(target.domain, settings.accountId, dependencies.cloudflare)
 
-      const stageEnv = {
+      const stageEnv: NodeJS.ProcessEnv = {
         AFFECT_CLOUDFLARE_ZONE: zone.name,
         AFFECT_CLOUDFLARE_ZONE_ID: zone.id,
         ...shared,
         AFFECT_GITHUB_OWNER: source.owner,
         AFFECT_PRODUCTION_HOST: 'custom',
         AFFECT_PREVIEW_HOST: 'workers.dev',
-        AFFECT_PREVIEW_ACCESS: 'cloudflare',
-      } satisfies NodeJS.ProcessEnv
+        AFFECT_PREVIEW_ACCESS: accessEmails === undefined ? 'cloudflare' : 'email',
+      }
+
+      if (accessEmails !== undefined) {
+        stageEnv['AFFECT_PREVIEW_EMAILS'] = accessEmails
+      }
 
       const selected = alchemyTarget({
         project: target.project,
@@ -316,12 +432,12 @@ export const reconcileOrgDeployments = async (
       await verifyOrgTarget(source, target)
       await verifyDomain(selected, dependencies.cloudflare)
 
-      if (target.stage === 'prod') {
+      if (production) {
         await configureOrgRepository(source, target)
       }
 
       dependencies.notice(`Deploying ${label}.`)
-      await dependencies.deploy(target, stageEnv)
+      await dependencies.deploy(target, stageEnv, bindings)
 
       const base = `repos/${target.repository}/deployments`
 
@@ -332,8 +448,9 @@ export const reconcileOrgDeployments = async (
           auto_merge: false,
           required_contexts: [],
           environment: environmentName(target),
-          production_environment: target.stage === 'prod',
-          transient_environment: target.stage !== 'prod',
+          production_environment: production,
+          transient_environment: !production,
+          payload: configuration === undefined ? {} : { configuration },
         }),
         'GitHub did not record the deployment.',
       )
@@ -350,7 +467,7 @@ export const reconcileOrgDeployments = async (
     } catch (error) {
       failures += 1
       dependencies.notice(
-        `Failed ${label}. ${error instanceof DeployRequestError ? error.message : 'Check source, hostname and provider configuration.'}`,
+        `Failed ${label}. ${error instanceof DeployRequestError || isOrgEnvError(error) ? error.message : 'Check source, hostname and provider configuration.'}`,
       )
     }
   }
@@ -433,7 +550,7 @@ const deployStage =
     settings: ProviderSettings,
     prepare: () => void,
   ): Dependencies['deploy'] =>
-  async (target, stageEnv) => {
+  async (target, stageEnv, bindings) => {
     const directory = mkdtempSync(path.join(tmpdir(), 'affect-org-'))
     const source = path.join(directory, 'app')
     const currentPath = env['PATH']
@@ -500,6 +617,7 @@ const deployStage =
           AFFECT_APP_DOMAIN: target.domain,
           AFFECT_APP_SOURCE: source,
           AFFECT_APP_REVISION: target.sha,
+          AFFECT_RUNTIME_BINDINGS: JSON.stringify(bindings),
           AFFECT_ARTIFACT_DIR: path.join(directory, 'worker'),
           ALCHEMY_STAGE: target.stage,
         },
@@ -525,6 +643,9 @@ if (import.meta.main) {
       accountId: secret('CLOUDFLARE_ACCOUNT_ID'),
       cloudflareToken: secret('CLOUDFLARE_API_TOKEN'),
       convexToken: secret('CONVEX_ACCESS_TOKEN'),
+      appSecrets: readOrgSecretStore(env['AFFECT_APP_SECRETS']),
+      accessEmails: env['AFFECT_ACCESS_EMAILS'] ?? '',
+      fingerprintKey: githubToken,
     }
 
     const source: OrgSource = {
@@ -566,9 +687,9 @@ if (import.meta.main) {
       },
       () => performance.now() < startDeadline,
     )
-  } catch {
+  } catch (error) {
     stderr.write(
-      'The organization deployment controller failed. Check its provider settings and deployment logs.\n',
+      `${isOrgEnvError(error) ? error.message : 'The organization deployment controller failed. Check its provider settings and deployment logs.'}\n`,
     )
     process.exitCode = 1
   }

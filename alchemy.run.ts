@@ -7,7 +7,7 @@ import * as Alchemy from 'alchemy'
 import * as Command from 'alchemy/Command'
 import { map as mapOutput } from 'alchemy/Output'
 import { FetchHttpClient, HttpClient, HttpClientRequest } from 'effect/http'
-import { Array as Arr, Effect, Layer, Option, Redacted, Schema, String } from 'effect'
+import { Array as Arr, Effect, Layer, Option, Record, Redacted, Schema, String } from 'effect'
 
 import { alchemyBindings, readAlchemyEnv } from './scripts/alchemy-env'
 import {
@@ -15,6 +15,7 @@ import {
   configuredAlchemyProject,
   workerIngressIssue,
 } from './scripts/alchemy-target'
+import { readOrgBindings } from './scripts/org-env'
 
 const controllerRepository = env['AFFECT_ORG_REPOSITORY_ID']
 const controller = controllerRepository !== undefined
@@ -47,7 +48,14 @@ const target = alchemyTarget({
   domain: appDomain,
 })
 
-const settings = readAlchemyEnv({ env, target })
+// The controller's Access email allowlist applies only to the edge policy.
+const settings = readAlchemyEnv({
+  env,
+  target: controller ? { production: target.production, previewRecipients: [] } : target,
+})
+
+const bindings = readOrgBindings(controller ? env['AFFECT_RUNTIME_BINDINGS'] : undefined)
+const redactBindings = Record.map((value: string) => Redacted.make(value))
 
 const accessToken = env['CONVEX_ACCESS_TOKEN']
 
@@ -406,7 +414,7 @@ export default Alchemy.Stack(
             },
           }
         : { source: './convex' }),
-      env: backendEnv,
+      env: { ...backendEnv, ...redactBindings(bindings.convex) },
     })
 
     const access = yield* previewAccess
@@ -454,6 +462,7 @@ export default Alchemy.Stack(
             main: build.outdir.pipe(mapOutput((path) => `${path}/modules/server-worker.js`)),
             assets: build.outdir.pipe(mapOutput((path) => `${path}/assets`)),
             bundle: false,
+            env: redactBindings(bindings.worker),
           })
 
     return {
