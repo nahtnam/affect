@@ -287,6 +287,86 @@ const checkRepository = (target: ReturnType<typeof alchemyTarget>, revision: str
   }
 }
 
+const decodeWorkflowPermissions = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      default_workflow_permissions: Schema.Literals(['read', 'write']),
+      can_approve_pull_request_reviews: Schema.Boolean,
+    }),
+  ),
+)
+
+const readWorkflowPermissions = (endpoint: string) => {
+  const result = gh(['api', '--hostname', 'github.com', endpoint])
+  const permissions = decodeWorkflowPermissions(result.stdout)
+
+  if (result.status !== 0 || Option.isNone(permissions)) {
+    throw new Error(
+      'Could not read the bootstrap repository’s GitHub Actions workflow permissions.',
+    )
+  }
+
+  return permissions.value
+}
+
+const initializeRepositoryWorkflows = (
+  target: ReturnType<typeof alchemyTarget>,
+  repositoryUrl: string,
+) => {
+  const repository = gh([
+    'api',
+    '--hostname',
+    'github.com',
+    `repos/${target.repository}`,
+    '--jq',
+    '[(.full_name | ascii_downcase), .private, .description] | @tsv',
+  ])
+
+  if (
+    repository.status !== 0 ||
+    String.trim(repository.stdout) !==
+      `${String.toLowerCase(target.repository)}\ttrue\t${target.repositoryDescription}` ||
+    git([...gitHubAuth, 'ls-remote', repositoryUrl], true) !== ''
+  ) {
+    throw new Error('Could not verify the target as an empty Affect bootstrap repository.')
+  }
+
+  const endpoint = `repos/${target.repository}/actions/permissions/workflow`
+  const baseline = readWorkflowPermissions(endpoint)
+
+  if (baseline.can_approve_pull_request_reviews) {
+    return
+  }
+
+  const update = gh([
+    'api',
+    '--hostname',
+    'github.com',
+    endpoint,
+    '--method',
+    'PUT',
+    '--field',
+    'can_approve_pull_request_reviews=true',
+  ])
+
+  if (update.status !== 0) {
+    throw new Error(
+      'Could not enable GitHub Actions pull request approvals for the bootstrap repository.',
+    )
+  }
+
+  const updated = readWorkflowPermissions(endpoint)
+
+  if (
+    !updated.can_approve_pull_request_reviews ||
+    updated.default_workflow_permissions !== baseline.default_workflow_permissions
+  ) {
+    throw new Error(
+      'Could not verify the bootstrap repository’s updated GitHub Actions workflow permissions.',
+    )
+  }
+}
+
 const guardPreviewLane = ({
   target,
   trusted,
@@ -468,6 +548,10 @@ const deploy = async ({
   }
 
   if (seedRepository) {
+    if (!isCI) {
+      initializeRepositoryWorkflows(target, repositoryUrl)
+    }
+
     // Preserve the source revision and its signature. A concurrent first push must win.
     git([
       ...gitHubAuth,

@@ -24,6 +24,7 @@ const launcher = fileURLToPath(new URL('../scripts/alchemy-deploy.ts', import.me
 const stack = fileURLToPath(new URL('../alchemy.run.ts', import.meta.url))
 const configuredProject = configuredAlchemyProject()
 const configuredRepository = `test-org/${configuredProject}`
+const workflowPermissions = `gh api --hostname github.com repos/${configuredRepository}/actions/permissions/workflow`
 const differentProject = configuredProject === 'other' ? 'another' : 'other'
 const revision = String.repeat(40)('a')
 const accountId = String.repeat(32)('b')
@@ -173,7 +174,13 @@ if (invocation === 'git') {
     else if (!${freshRepository}) console.log('git@github.com:test-org/${slug}.git')
   }
   if (args.slice(0, 3).join(' ') === 'remote add origin') writeFileSync('origin', args[3])
-  if (args.includes('push') && existsSync('fail-push')) process.exit(7)
+  if (args.includes('ls-remote') && existsSync('main-pushed')) {
+    console.log('${revision}\\trefs/heads/main')
+  }
+  if (args.includes('push')) {
+    if (existsSync('fail-push')) process.exit(7)
+    writeFileSync('main-pushed', '')
+  }
 } else if (invocation === 'gh') {
   if (args[0] === 'auth') console.log('fixture-github-token')
   if (args.includes('user')) console.log('test-org')
@@ -192,7 +199,26 @@ if (invocation === 'git') {
       console.error('HTTP 404')
       process.exit(1)
     }
-    console.log('true\\tProvisioned by Affect Alchemy')
+    const description = 'true\\tProvisioned by Affect Alchemy'
+    const name = existsSync('wrong-repository') ? 'other-org/${slug}' : 'test-org/${slug}'
+    console.log(args.some((arg) => arg.includes('.full_name')) ? name + '\\t' + description : description)
+  }
+  if (args.includes('repos/test-org/${slug}/actions/permissions/workflow')) {
+    if (args.includes('PUT')) {
+      if (existsSync('fail-permission-update')) {
+        console.error('HTTP 409 fixture-permission-secret')
+        process.exit(8)
+      }
+      if (!existsSync('ignore-permission-update')) writeFileSync('pr-approvals-enabled', '')
+    } else {
+      const enabled = existsSync('pr-approvals-enabled')
+      const writeDefault = existsSync('write-workflow-default') ||
+        (enabled && existsSync('change-workflow-default'))
+      console.log(existsSync('invalid-workflow-permissions') ? 'fixture-permission-secret' : JSON.stringify({
+        default_workflow_permissions: writeDefault ? 'write' : 'read',
+        can_approve_pull_request_reviews: enabled,
+      }))
+    }
   }
 } else {
   if (process.env.BUN_OPTIONS !== '--no-env-file') process.exit(10)
@@ -201,7 +227,10 @@ if (invocation === 'git') {
   if (process.env.ALCHEMY_STAGE === 'prod') {
     if (process.env.GITHUB_TOKEN !== 'fixture-github-token') process.exit(3)
     if (process.env.AFFECT_PREVIEW_EMAIL_TOKEN) process.exit(4)
-    appendFileSync('repo-provisioned', '')
+    if (args.includes('deploy')) {
+      appendFileSync('repo-provisioned', '')
+      if (existsSync('concurrent-push')) writeFileSync('main-pushed', '')
+    }
   } else if (process.env.GITHUB_TOKEN || process.env.GH_TOKEN) process.exit(3)
   if (invocation === 'alchemy-ci-apply.ts' &&
       (process.env.CI !== 'true' || process.env.AFFECT_PREVIEW_STATE_TOKEN !== 'fixture-preview-state-token')) {
@@ -464,7 +493,7 @@ describe('Alchemy launcher', () => {
     expect(deployment.status).toBe(0)
     expect(current.calls()).toContain('check.yml/runs')
     expect(current.calls()).toContain('alchemy-ci-apply.ts')
-    expect(current.calls()).not.toContain('gh auth token')
+    expect(current.calls()).not.toMatch(/gh auth token|\/actions\/permissions\/workflow/u)
     expect(current.observedEnv()).toMatchObject({
       convexToken: 'fixture-ci-team-token',
       previewEmails: 'reviewer@example.test',
@@ -770,22 +799,120 @@ describe('Alchemy launcher', () => {
     expect(current.run(['pr-12']).status).toBe(0)
   })
 
-  it('retries a failed initial Git push against the same empty provisioned repository', () => {
+  it.each(['read', 'write'])(
+    'preserves the %s workflow default before initial push',
+    (baseline) => {
+      const current = fixture({ freshRepository: true })
+
+      if (baseline === 'write') {
+        writeFileSync(path.join(current.root, 'write-workflow-default'), '')
+      }
+
+      const result = current.run(['prod'])
+
+      expect(result.status).toBe(0)
+      expect(
+        Array.filter(String.split(current.calls(), '\n'), (call) =>
+          /alchemy deploy|permissions\/workflow|push --force-with-lease/u.test(call),
+        ),
+      ).toStrictEqual([
+        'alchemy deploy --yes --env-file /dev/null',
+        workflowPermissions,
+        `${workflowPermissions} --method PUT --field can_approve_pull_request_reviews=true`,
+        workflowPermissions,
+        expect.stringContaining('push --force-with-lease=refs/heads/main:'),
+      ])
+
+      const previousCalls = current.calls().length
+      expect(current.run(['prod']).status).toBe(0)
+      const rerun = String.slice(previousCalls)(current.calls())
+      expect(rerun).toContain('check.yml/runs')
+      expect(rerun).not.toMatch(/permissions\/workflow|push --force-with-lease/u)
+    },
+  )
+
+  it('does not configure workflow permissions when planning a new production repository', () => {
+    const current = fixture({ freshRepository: true })
+
+    expect(current.run(['--plan', 'prod']).status).toBe(0)
+    expect(current.calls()).toContain('alchemy plan')
+    expect(current.calls()).not.toMatch(/permissions\/workflow|push --force-with-lease/u)
+  })
+
+  it('preserves the existing production seed behavior in generic CI', () => {
+    const current = fixture({ freshRepository: true })
+
+    const result = current.run(['prod'], {
+      ...previewConfig,
+      AFFECT_CLOUDFLARE_ZONE: 'example.test',
+      AFFECT_CLOUDFLARE_ZONE_ID: zoneId,
+      CI: 'true',
+    })
+
+    expect(result.status).toBe(0)
+    expect(current.calls()).toContain('push --force-with-lease=refs/heads/main:')
+    expect(current.calls()).not.toContain('/actions/permissions/workflow')
+  })
+
+  it.each(['concurrent-push', 'wrong-repository'])(
+    'does not configure workflow permissions after apply when the fixture has %s',
+    (marker) => {
+      const current = fixture({ freshRepository: true })
+      writeFileSync(path.join(current.root, marker), '')
+
+      const result = current.run(['prod'])
+
+      expect(result.status).toBe(1)
+      expect(result.stderr).toContain(
+        'Could not verify the target as an empty Affect bootstrap repository',
+      )
+      expect(current.calls()).toContain('alchemy deploy')
+      expect(current.calls()).not.toMatch(/permissions\/workflow|push --force-with-lease/u)
+    },
+  )
+
+  it.each([
+    ['invalid-workflow-permissions', 'Could not read'],
+    ['fail-permission-update', 'Could not enable'],
+    ['ignore-permission-update', 'Could not verify'],
+    ['change-workflow-default', 'Could not verify'],
+  ])('blocks the initial push on %s', (marker, expectedError) => {
+    const current = fixture({ freshRepository: true })
+    writeFileSync(path.join(current.root, marker), '')
+
+    const result = current.run(['prod'])
+
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain(`${expectedError} `)
+    expect(result.stdout + result.stderr).not.toContain('fixture-permission-secret')
+    expect(current.calls()).toContain(workflowPermissions)
+    expect(current.calls()).not.toMatch(/push --force-with-lease|remote add origin/u)
+  })
+
+  it('retries a failed initial Git push without changing the repository permissions again', () => {
     const current = fixture({ freshRepository: true })
     const failure = path.join(current.root, 'fail-push')
     writeFileSync(failure, '')
 
-    expect(current.run(['prod']).status).toBe(1)
+    const failed = current.run(['prod'])
     rmSync(failure)
 
     const retry = current.run(['prod'])
-    expect(retry.status).toBe(0)
+    expect([failed.status, retry.status]).toStrictEqual([1, 0])
     expect(current.calls()).toContain(`ls-remote https://github.com/${configuredRepository}.git`)
     expect(
       Option.getOrUndefined(
         String.match(/push --force-with-lease=refs\/heads\/main:/gu)(current.calls()),
       ),
     ).toHaveLength(2)
+    expect(
+      Array.filter(String.split(current.calls(), '\n'), String.startsWith(workflowPermissions)),
+    ).toStrictEqual([
+      workflowPermissions,
+      `${workflowPermissions} --method PUT --field can_approve_pull_request_reviews=true`,
+      workflowPermissions,
+      workflowPermissions,
+    ])
     expect(current.calls()).toContain(
       `remote add origin https://github.com/${configuredRepository}.git`,
     )
