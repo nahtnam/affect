@@ -44,11 +44,15 @@ export default defineConfig({
         'scripts/alchemy-deploy.ts',
         'scripts/alchemy-lock.ts',
         'scripts/org-deploy.ts',
+        'scripts/org-bootstrap.ts',
+        'scripts/org-event-envelope.ts',
         'scripts/org-sandbox.ts',
         'scripts/build-worker-artifact.ts',
         'tests/alchemy-ci-apply.test.ts',
         'tests/alchemy-launcher.test.ts',
         'tests/org-sandbox.test.ts',
+        'tests/org-bootstrap.test.ts',
+        'tests/org-relay.test.ts',
       ],
       rules: {
         'effecttsgo/node-builtin-import': 'off',
@@ -56,7 +60,14 @@ export default defineConfig({
     },
     {
       // The controller serializes deployments and validates each provider JSON response.
-      files: ['scripts/org-deploy.ts', 'scripts/org-source.ts'],
+      files: [
+        'scripts/org-bootstrap.ts',
+        'scripts/org-deploy.ts',
+        'scripts/org-event-envelope.ts',
+        'scripts/org-oidc.ts',
+        'scripts/org-relay.ts',
+        'scripts/org-source.ts',
+      ],
       rules: {
         'eslint/no-await-in-loop': 'off',
         'anti-slop/no-unknown-parameters': 'off',

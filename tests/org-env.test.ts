@@ -1,4 +1,4 @@
-import { String } from 'effect'
+import { Option, Schema, String } from 'effect'
 import { describe, expect, it } from 'vitest'
 import {
   bindingFingerprint,
@@ -6,9 +6,9 @@ import {
   OrgEnvError,
   readOrgBindings,
   readOrgDeclarations,
-  readOrgSecretStore,
   selectOrgBindings,
 } from '../scripts/org-env'
+import type { OrgValueReader } from '../scripts/org-env'
 
 const empty = { convex: {}, worker: {} }
 
@@ -18,30 +18,38 @@ const declarations = readOrgDeclarations(`{
   "APP_WORKER": { "consumers": ["worker"], "stages": ["preview"] }
 }`)
 
-const secretStore = readOrgSecretStore(`{
-  "22": {
-    "production": { "APP_SHARED": "prod", "APP_CONVEX": "dev-test-22", "APP_WORKER": "unused" },
-    "preview": { "APP_SHARED": "test", "APP_WORKER": " fresh\\nkey ", "APP_REMOVED": false }
-  },
-  "23": { "production": { "APP_SHARED": "other-prod", "APP_CONVEX": "dev-test-23" } }
-}`)
+const values = new Map<
+  number,
+  Partial<Record<Parameters<OrgValueReader>[1], ReturnType<OrgValueReader>>>
+>([
+  [
+    22,
+    {
+      production: { APP_SHARED: 'prod', APP_CONVEX: 'dev-test-22', APP_WORKER: 'unused' },
+      preview: { APP_SHARED: 'test', APP_WORKER: ' fresh\nkey ', APP_REMOVED: false },
+    },
+  ],
+  [23, { production: { APP_SHARED: 'other-prod', APP_CONVEX: 'dev-test-23' } }],
+])
+
+const readValues: OrgValueReader = (repository, stage) => values.get(repository)?.[stage] ?? {}
 
 describe('organization application environment', () => {
   it('selects only declared consumers for the immutable repository ID and target stage', () => {
     expect(
-      selectOrgBindings({ repositoryId: 22, stage: 'prod', declarations, secretStore }),
+      selectOrgBindings({ repositoryId: 22, stage: 'prod', declarations, readValues }),
     ).toStrictEqual({
       convex: { APP_SHARED: 'prod', APP_CONVEX: 'dev-test-22' },
       worker: { APP_SHARED: 'prod' },
     })
     expect(
-      selectOrgBindings({ repositoryId: 22, stage: 'pr-72', declarations, secretStore }),
+      selectOrgBindings({ repositoryId: 22, stage: 'pr-72', declarations, readValues }),
     ).toStrictEqual({
       convex: { APP_SHARED: 'test' },
       worker: { APP_SHARED: 'test', APP_WORKER: ' fresh\nkey ' },
     })
     expect(
-      selectOrgBindings({ repositoryId: 23, stage: 'prod', declarations, secretStore }),
+      selectOrgBindings({ repositoryId: 23, stage: 'prod', declarations, readValues }),
     ).toStrictEqual({
       convex: { APP_SHARED: 'other-prod', APP_CONVEX: 'dev-test-23' },
       worker: { APP_SHARED: 'other-prod' },
@@ -50,26 +58,24 @@ describe('organization application environment', () => {
 
   it('fails for missing values without borrowing from another repository or stage', () => {
     expect(() =>
-      selectOrgBindings({ repositoryId: 23, stage: 'pr-72', declarations, secretStore }),
-    ).toThrow('Set AFFECT_APP_SECRETS["23"].preview.APP_SHARED in the controller repository.')
+      selectOrgBindings({ repositoryId: 23, stage: 'pr-72', declarations, readValues }),
+    ).toThrow('Set the APP_23_PREVIEW_SHARED Actions secret in the deploy repository.')
     expect(() =>
-      selectOrgBindings({ repositoryId: 24, stage: 'prod', declarations, secretStore }),
-    ).toThrow('Set AFFECT_APP_SECRETS["24"].production.APP_SHARED in the controller repository.')
+      selectOrgBindings({ repositoryId: 24, stage: 'prod', declarations, readValues }),
+    ).toThrow('Set the APP_24_PRODUCTION_SHARED Actions secret in the deploy repository.')
     expect(() =>
-      selectOrgBindings({ repositoryId: 22, stage: 'dev', declarations, secretStore }),
+      selectOrgBindings({ repositoryId: 22, stage: 'dev', declarations, readValues }),
     ).toThrow('Application environment bindings require a valid deployment stage.')
   })
 
   it('treats missing declarations as no managed values even when values remain in the store', () => {
-    expect(readOrgSecretStore(undefined)).toStrictEqual({})
-    expect(readOrgSecretStore('')).toStrictEqual({})
     expect(readOrgBindings(undefined)).toStrictEqual(empty)
     expect(
       selectOrgBindings({
         repositoryId: 22,
         stage: 'prod',
         declarations: readOrgDeclarations(undefined),
-        secretStore,
+        readValues,
       }),
     ).toStrictEqual(empty)
   })
@@ -98,26 +104,21 @@ describe('organization application environment', () => {
     )
   })
 
-  it.each([
-    '{"never-echo":',
-    '{"owner/app":{"production":{"APP_SHARED":"never-echo"}}}',
-    '{"022":{"production":{"APP_SHARED":"never-echo"}}}',
-    '{"9007199254740992":{"production":{"APP_SHARED":"never-echo"}}}',
-    '{"22":{"prod":{"APP_SHARED":"never-echo"}}}',
-    '{"22":{"preview":[]}}',
-  ])('rejects an invalid controller store with a fixed error', (raw) => {
-    expect(() => readOrgSecretStore(raw)).toThrow(
-      OrgEnvError.make({ message: 'AFFECT_APP_SECRETS has an invalid format.' }),
-    )
-  })
-
   it.each(['null', 'false', '0', '{}', '""', '"  "', '"with\\u0000NUL"'])(
     'requires a nonblank string for a selected named value',
     (value) => {
-      const invalid = readOrgSecretStore(`{"22":{"production":{"APP_SHARED":${value}}}}`)
       expect(() =>
-        selectOrgBindings({ repositoryId: 22, stage: 'prod', declarations, secretStore: invalid }),
-      ).toThrow('Set AFFECT_APP_SECRETS["22"].production.APP_SHARED in the controller repository.')
+        selectOrgBindings({
+          repositoryId: 22,
+          stage: 'prod',
+          declarations,
+          readValues: () => ({
+            APP_SHARED: Option.getOrThrow(
+              Schema.decodeOption(Schema.fromJsonString(Schema.Unknown))(value),
+            ),
+          }),
+        }),
+      ).toThrow('Set the APP_22_PRODUCTION_SHARED Actions secret in the deploy repository.')
     },
   )
 
@@ -150,7 +151,7 @@ describe('organization application environment', () => {
         declarations: readOrgDeclarations(
           `{"APP_SHARED":{"stages":["production"],"consumers":["${consumer}"]}}`,
         ),
-        secretStore: readOrgSecretStore(`{"22":{"production":{"APP_SHARED":"${value}"}}}`),
+        readValues: () => ({ APP_SHARED: value }),
       }),
     ).toThrow(`APP_SHARED exceeds the ${consumer} binding size limit.`)
   })

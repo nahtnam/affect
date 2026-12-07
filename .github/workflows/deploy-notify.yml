@@ -1,0 +1,28 @@
+name: Notify Affect deployment
+
+on:
+  workflow_run:
+    workflows: [check]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  wake:
+    if: vars.AFFECT_DEPLOY_RELAY_URL != '' && github.event.repository.private && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.id == github.event.repository.id
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      id-token: write
+    steps:
+      - name: Wake the shared deploy workflow
+        env:
+          AFFECT_RELAY_URL: ${{ vars.AFFECT_DEPLOY_RELAY_URL }}
+        run: |
+          set -euo pipefail
+          case "$AFFECT_RELAY_URL" in https://*/github) ;; *) exit 1 ;; esac
+          token=$(curl -fsS --max-time 10 \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=affect-deploy%3A$GITHUB_REPOSITORY_OWNER_ID" | jq -er .value)
+          curl -fsS --max-time 15 --request POST \
+            -H "Authorization: Bearer $token" "$AFFECT_RELAY_URL"

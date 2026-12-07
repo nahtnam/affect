@@ -1,8 +1,17 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import {
+  appendFileSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { env, execPath, stderr, stdout } from 'node:process'
+import { argv, env, execPath, stderr, stdout } from 'node:process'
 import { parseEnv } from 'node:util'
 import { Array, Option, Record, Schema, String } from 'effect'
 import { alchemyEnvKeys } from './alchemy-env'
@@ -10,14 +19,16 @@ import { alchemyPreviewEmails, alchemyTarget } from './alchemy-target'
 import {
   OrgEnvError,
   bindingFingerprint,
+  deploymentSecretNames,
   maxOrgDeclarationBytes,
+  orgActionsSecret,
   readOrgDeclarations,
-  readOrgSecretStore,
   selectOrgBindings,
 } from './org-env'
-import type { OrgBindings } from './org-env'
+import type { OrgBindings, OrgValueReader } from './org-env'
+import { openOrgEvent, sealOrgEvent } from './org-event-envelope'
 import { configureOrgRepository, discoverOrgTargets, verifyOrgTarget } from './org-source'
-import type { OrgSource, OrgTarget } from './org-source'
+import type { OrgRepositoryHint, OrgSource, OrgTarget } from './org-source'
 
 // Only controller-authored diagnostics are safe to include in workflow output.
 class DeployDiagnosticError extends Error {
@@ -72,11 +83,11 @@ const api = (base: string, token: string, extraHeaders?: HeadersInit) => {
 }
 
 const id = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/u))
-const name = Schema.String.check(Schema.isPattern(/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/u))
+const hostnameValue = Schema.String.check(Schema.isPattern(/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/u))
 
 const Zone = Schema.Struct({
   success: Schema.Literal(true),
-  result: Schema.Array(Schema.Struct({ id, name, account: Schema.Struct({ id }) })),
+  result: Schema.Array(Schema.Struct({ id, name: hostnameValue, account: Schema.Struct({ id }) })),
   result_info: Schema.Struct({ total_count: Schema.Int }),
 })
 
@@ -92,12 +103,14 @@ const Subdomain = Schema.Struct({
 
 const Domain = Schema.Struct({
   success: Schema.Literal(true),
-  result: Schema.Array(Schema.Struct({ hostname: name, service: Schema.String, zone_id: id })),
+  result: Schema.Array(
+    Schema.Struct({ hostname: hostnameValue, service: Schema.String, zone_id: id }),
+  ),
 })
 
 const Dns = Schema.Struct({
   success: Schema.Literal(true),
-  result: Schema.Array(Schema.Struct({ name, type: Schema.String })),
+  result: Schema.Array(Schema.Struct({ name: hostnameValue, type: Schema.String })),
   result_info: Schema.Struct({ total_pages: Schema.Int }),
 })
 
@@ -129,7 +142,7 @@ type ProviderSettings = {
   accountId: string
   cloudflareToken: string
   convexToken: string
-  appSecrets?: ReturnType<typeof readOrgSecretStore>
+  readValues?: OrgValueReader
   fingerprintKey?: string
   accessEmails?: string
 }
@@ -139,6 +152,7 @@ type Dependencies = {
   convex: (endpoint: string) => Promise<unknown>
   deploy: (target: OrgTarget, settings: NodeJS.ProcessEnv, bindings: OrgBindings) => Promise<void>
   notice: (message: string) => void
+  recordFailure?: (target: OrgTarget, diagnostic: string) => Promise<void>
 }
 
 const providerSettings = async (
@@ -268,7 +282,7 @@ const currentDeployment = async (
   source: OrgSource,
   target: OrgTarget,
   actorId: number,
-  configuration: string | undefined,
+  configuration: string | undefined | null,
 ) => {
   const base = `repos/${target.repository}/deployments`
 
@@ -293,7 +307,10 @@ const currentDeployment = async (
     Schema.Union([DeploymentConfig, Schema.fromJsonString(DeploymentConfig)]),
   )(newest.value.payload)
 
-  if ((Option.isSome(previous) ? previous.value.configuration : undefined) !== configuration) {
+  if (
+    configuration !== null &&
+    (Option.isSome(previous) ? previous.value.configuration : undefined) !== configuration
+  ) {
     return false
   }
 
@@ -342,7 +359,6 @@ const configuredStage = (
   target: OrgTarget,
   settings: ProviderSettings,
   declarations: ReturnType<typeof readOrgDeclarations>,
-  secretStore: ReturnType<typeof readOrgSecretStore>,
 ) => {
   const production = target.stage === 'prod'
   const inputEmails = production ? '' : String.trim(settings.accessEmails ?? '')
@@ -354,7 +370,7 @@ const configuredStage = (
     repositoryId: target.repositoryId,
     stage: target.stage,
     declarations,
-    secretStore,
+    readValues: settings.readValues,
   })
 
   // Scope the opaque receipt to one app and stage, even for identical values.
@@ -368,13 +384,34 @@ const configuredStage = (
   return { production, accessEmails, bindings, configuration }
 }
 
+const reportOrgFailure = async (
+  dependencies: Dependencies,
+  target: OrgTarget,
+  label: string,
+  error: unknown,
+) => {
+  const diagnostic =
+    error instanceof DeployDiagnosticError || isOrgEnvError(error)
+      ? error.message
+      : 'Check source, hostname and provider configuration.'
+
+  const { recordFailure, notice } = dependencies
+
+  notice(`Failed ${label}. ${diagnostic}`)
+
+  if (recordFailure !== undefined) {
+    await recordFailure(target, diagnostic).catch(() => null)
+  }
+}
+
 export const reconcileOrgDeployments = async (
   source: OrgSource,
   settings: ProviderSettings,
   dependencies: Dependencies,
   canStart = () => true,
+  repository?: OrgRepositoryHint,
 ) => {
-  const targets = await discoverOrgTargets(source, dependencies.notice)
+  const targets = await discoverOrgTargets(source, dependencies.notice, repository)
 
   if (targets.length === 0) {
     return
@@ -389,7 +426,6 @@ export const reconcileOrgDeployments = async (
   let shared: Awaited<ReturnType<typeof providerSettings>> | undefined
   let failures = 0
   const declarationsByRepo = new Map<number, ReturnType<typeof readOrgDeclarations>>()
-  const secretStore = settings.appSecrets ?? readOrgSecretStore(undefined)
 
   for (const target of targets) {
     if (!canStart()) {
@@ -409,7 +445,6 @@ export const reconcileOrgDeployments = async (
         target,
         settings,
         declarations,
-        secretStore,
       )
 
       if (await currentDeployment(source, target, actor.id, configuration)) {
@@ -478,9 +513,7 @@ export const reconcileOrgDeployments = async (
       })
     } catch (error) {
       failures += 1
-      dependencies.notice(
-        `Failed ${label}. ${error instanceof DeployDiagnosticError || isOrgEnvError(error) ? error.message : 'Check source, hostname and provider configuration.'}`,
-      )
+      await reportOrgFailure(dependencies, target, label, error)
     }
   }
 
@@ -561,6 +594,7 @@ const deployStage =
     githubToken: string,
     settings: ProviderSettings,
     prepare: () => void,
+    privateLogs: boolean,
   ): Dependencies['deploy'] =>
   async (target, stageEnv, bindings) => {
     const directory = mkdtempSync(path.join(tmpdir(), 'affect-org-'))
@@ -633,75 +667,271 @@ const deployStage =
           AFFECT_ARTIFACT_DIR: path.join(directory, 'worker'),
           ALCHEMY_STAGE: target.stage,
         },
-        stdio: ['ignore', 'inherit', 'inherit'],
+        stdio: privateLogs ? ['ignore', 'inherit', 'inherit'] : 'ignore',
       })
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }
   }
 
+const secretSlots = 12
+
+const Scope = Schema.Struct({
+  hint: Schema.Struct({
+    repository: Schema.String,
+    repositoryId: Schema.Int.check(
+      Schema.isGreaterThan(0),
+      Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
+    ),
+  }),
+  names: Schema.Array(
+    Schema.String.check(Schema.isPattern(/^APP_[1-9][0-9]*_(?:PRODUCTION|PREVIEW)_[A-Z0-9_]+$/u)),
+  ).check(Schema.isMaxLength(secretSlots), Schema.isUnique()),
+})
+
+const ScopeJson = Schema.fromJsonString(Scope)
+
+const readEventHint = async (source: OrgSource, controller: string): Promise<OrgRepositoryHint> => {
+  const event = env['AFFECT_DEPLOY_EVENT'] ?? ''
+  const repositoryId = env['AFFECT_DEPLOY_REPOSITORY_ID'] ?? ''
+
+  if (event !== '' && repositoryId === '') {
+    return String.startsWith('scheduled.')(event)
+      ? await openOrgEvent(String.slice(10)(event), secret('DEPLOY_GITHUB_TOKEN'), controller)
+      : await openOrgEvent(event, secret('AFFECT_DISPATCH_TOKEN'), controller)
+  }
+
+  if (
+    event !== '' ||
+    !/^[1-9][0-9]{0,15}$/u.test(repositoryId) ||
+    !Number.isSafeInteger(Number(repositoryId))
+  ) {
+    throw new DeployDiagnosticError(
+      'Supply exactly one repository ID or authenticated deployment event.',
+    )
+  }
+
+  const repository = only(
+    Schema.Struct({ full_name: Schema.String, id: Schema.Literal(Number(repositoryId)) }),
+    await source.github(`repositories/${repositoryId}`),
+    'GitHub returned a different repository.',
+  )
+
+  return { repository: repository.full_name, repositoryId: repository.id }
+}
+
+export const pendingOrgRepositories = async (source: OrgSource) => {
+  const targets = await discoverOrgTargets(source)
+  const pending = new Map<number, OrgRepositoryHint>()
+
+  if (targets.length === 0) {
+    return []
+  }
+
+  const actor = only(
+    Schema.Struct({ id: Schema.Int }),
+    await source.github('user'),
+    'Could not identify the deployment account.',
+  )
+
+  for (const target of targets) {
+    if (
+      !pending.has(target.repositoryId) &&
+      !(await currentDeployment(source, target, actor.id, null))
+    ) {
+      pending.set(target.repositoryId, {
+        repository: target.repository,
+        repositoryId: target.repositoryId,
+      })
+    }
+  }
+
+  return Array.fromIterable(pending.values())
+}
+
+const schedulePending = async (source: OrgSource, controller: string, githubToken: string) => {
+  const dispatch = api('https://api.github.com/', secret('AFFECT_SCHEDULER_TOKEN'))
+
+  for (const hint of await pendingOrgRepositories(source)) {
+    const envelope = await sealOrgEvent(hint, githubToken, controller)
+
+    await dispatch(`repos/${controller}/actions/workflows/org-deploy.yml/dispatches`, 'POST', {
+      ref: 'main',
+      inputs: { event: `scheduled.${envelope}` },
+    })
+  }
+}
+
+const prepareScope = async (source: OrgSource, controller: string, scopeFile: string) => {
+  const hint = await readEventHint(source, controller)
+  const targets = await discoverOrgTargets(source, undefined, hint)
+  const [target] = targets
+  const declarations = target === undefined ? {} : await readDeclarations(source, target)
+
+  const names = Array.dedupe(
+    Array.flatMap((entry: OrgTarget) =>
+      deploymentSecretNames(entry.repositoryId, entry.stage, declarations),
+    )(targets),
+  )
+
+  if (names.length > secretSlots) {
+    throw new DeployDiagnosticError(
+      'Declare at most 12 total secret values across production and preview for one app.',
+    )
+  }
+
+  const scope = Option.getOrThrow(Schema.encodeOption(ScopeJson)({ hint, names }))
+
+  for (const name of names) {
+    stdout.write(`::add-mask::${name}\n`)
+  }
+
+  writeFileSync(scopeFile, scope, {
+    mode: 0o600,
+    flag: 'wx',
+  })
+  appendFileSync(
+    secret('GITHUB_OUTPUT'),
+    `active=${targets.length > 0}\n${Array.join(
+      Array.map((name: string, index) => `secret_${index}=${name}\n`)(names),
+      '',
+    )}`,
+  )
+}
+
+export const scopedOrgValues = (
+  names: readonly string[],
+  settings: NodeJS.ProcessEnv,
+): OrgValueReader => {
+  const selected = new Map<string, string>()
+
+  for (const [index, name] of names.entries()) {
+    const value = settings[`AFFECT_APP_SECRET_${index}`]
+
+    if (value !== undefined) {
+      selected.set(name, value)
+    }
+  }
+
+  return (repositoryId, stage, requested) =>
+    Record.fromEntries(
+      Array.map(
+        (name: string) =>
+          [name, selected.get(orgActionsSecret(repositoryId, stage, name))] as const,
+      )(requested),
+    )
+}
+
+const runActions = async () => {
+  const owner = secret('GITHUB_REPOSITORY_OWNER')
+  const controller = secret('GITHUB_REPOSITORY')
+
+  if (
+    secret('AFFECT_DEPLOY_CONTROLLER') !== controller ||
+    env['GITHUB_REF'] !== 'refs/heads/main'
+  ) {
+    throw new DeployDiagnosticError('Run the designated deployment workflow from main.')
+  }
+
+  const githubToken = secret('DEPLOY_GITHUB_TOKEN')
+
+  const source: OrgSource = {
+    owner,
+    controller,
+    github: api('https://api.github.com/', githubToken, {
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+    }),
+  }
+
+  const anchor = only(
+    Schema.Struct({
+      full_name: Schema.Literal(controller),
+      private: Schema.Boolean,
+      default_branch: Schema.Literal('main'),
+    }),
+    await source.github(`repos/${controller}`),
+    'Could not verify the designated deployment repository.',
+  )
+
+  const scopeFile = path.join(secret('RUNNER_TEMP'), 'affect-deployment-scope.json')
+
+  if (argv[2] === '--schedule') {
+    await schedulePending(source, controller, githubToken)
+
+    return
+  }
+
+  if (argv[2] === '--prepare') {
+    await prepareScope(source, controller, scopeFile)
+
+    return
+  }
+
+  const { hint, names } = only(
+    ScopeJson,
+    readFileSync(scopeFile, 'utf-8'),
+    'The deployment secret selection could not be read.',
+  )
+
+  const settings = {
+    accountId: secret('CLOUDFLARE_ACCOUNT_ID'),
+    cloudflareToken: secret('CLOUDFLARE_API_TOKEN'),
+    convexToken: secret('CONVEX_ACCESS_TOKEN'),
+    readValues: scopedOrgValues(names, env),
+    accessEmails: env['AFFECT_ACCESS_EMAILS'] ?? '',
+    fingerprintKey: githubToken,
+  }
+
+  await reconcileOrgDeployments(
+    source,
+    settings,
+    {
+      cloudflare: api('https://api.cloudflare.com/client/v4/', settings.cloudflareToken),
+      convex: api('https://api.convex.dev/v1/', settings.convexToken),
+      deploy: deployStage(source, githubToken, settings, prepareSandbox(), anchor.private),
+      notice: (message) => {
+        if (anchor.private) {
+          stdout.write(`${message}\n`)
+        }
+      },
+      recordFailure: async (target, diagnostic) => {
+        await verifyOrgTarget(source, target)
+        const base = `repos/${target.repository}/deployments`
+
+        const deployment = only(
+          Deployment,
+          await source.github(base, 'POST', {
+            ref: target.sha,
+            auto_merge: false,
+            required_contexts: [],
+            environment: environmentName(target),
+            production_environment: target.stage === 'prod',
+            transient_environment: target.stage !== 'prod',
+          }),
+          'Could not record a GitHub deployment failure.',
+        )
+
+        if (deployment.sha === target.sha) {
+          await source.github(`${base}/${deployment.id}/statuses`, 'POST', {
+            state: 'failure',
+            description: String.slice(0, 140)(diagnostic),
+            auto_inactive: false,
+          })
+        }
+      },
+    },
+    undefined,
+    hint,
+  )
+}
+
 if (import.meta.main) {
   try {
-    const owner = secret('GITHUB_REPOSITORY_OWNER')
-    const controller = secret('GITHUB_REPOSITORY')
-
-    if (secret('AFFECT_DEPLOY_CONTROLLER') !== controller) {
-      throw new Error('The workflow must run in its designated controller repository.')
-    }
-
-    const githubToken = secret('DEPLOY_GITHUB_TOKEN')
-
-    const settings = {
-      accountId: secret('CLOUDFLARE_ACCOUNT_ID'),
-      cloudflareToken: secret('CLOUDFLARE_API_TOKEN'),
-      convexToken: secret('CONVEX_ACCESS_TOKEN'),
-      appSecrets: readOrgSecretStore(env['AFFECT_APP_SECRETS']),
-      accessEmails: env['AFFECT_ACCESS_EMAILS'] ?? '',
-      fingerprintKey: githubToken,
-    }
-
-    const source: OrgSource = {
-      owner,
-      controller,
-      github: api('https://api.github.com/', githubToken, {
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-      }),
-    }
-
-    const repository = only(
-      Schema.Struct({
-        full_name: Schema.Literal(controller),
-        private: Schema.Literal(true),
-        default_branch: Schema.Literal('main'),
-      }),
-      await source.github(`repos/${controller}`),
-      'The controller must be a private repository with a main branch.',
-    )
-
-    if (env['GITHUB_REF'] !== `refs/heads/${repository.default_branch}`) {
-      throw new Error('Run the controller workflow from main.')
-    }
-
-    // Keep room for a backend push and a Worker build before the runner timeout.
-    const startDeadline = performance.now() + 20 * 60_000
-
-    await reconcileOrgDeployments(
-      source,
-      settings,
-      {
-        cloudflare: api('https://api.cloudflare.com/client/v4/', settings.cloudflareToken),
-        convex: api('https://api.convex.dev/v1/', settings.convexToken),
-        deploy: deployStage(source, githubToken, settings, prepareSandbox()),
-        notice: (message) => {
-          stdout.write(`${message}\n`)
-        },
-      },
-      () => performance.now() < startDeadline,
-    )
-  } catch (error) {
+    await runActions()
+  } catch {
     stderr.write(
-      `${error instanceof DeployDiagnosticError || isOrgEnvError(error) ? error.message : 'The organization deployment controller failed. Check its provider settings and deployment logs.'}\n`,
+      'The deployment did not finish. Check the once-per-namespace credentials and the app repository’s Deployments tab.\n',
     )
     process.exitCode = 1
   }

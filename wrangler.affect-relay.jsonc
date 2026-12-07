@@ -1,0 +1,9 @@
+{
+  "name": "affect-deploy-relay",
+  "main": "scripts/org-relay.ts",
+  "compatibility_date": "2026-10-26",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+}

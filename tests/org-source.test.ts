@@ -347,7 +347,14 @@ describe(configureOrgRepository, () => {
 
     expect(writes).toStrictEqual([
       [endpoint, 'PATCH', settings],
-      [workflowPermissions, 'PUT', { can_approve_pull_request_reviews: true }],
+      [
+        workflowPermissions,
+        'PUT',
+        {
+          default_workflow_permissions: 'read',
+          can_approve_pull_request_reviews: true,
+        },
+      ],
     ])
   })
 

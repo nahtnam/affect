@@ -9,6 +9,8 @@ export type OrgGitHub = (
 
 export type OrgSource = { owner: string; controller: string; github: OrgGitHub }
 
+export type OrgRepositoryHint = { repository: string; repositoryId: number }
+
 type Notice = (message: string) => void
 
 export type OrgTarget = {
@@ -191,7 +193,7 @@ const readPages = async <S extends Schema.Decoder<unknown>>(
 
 const readOwner = async ({ owner, controller, github }: OrgSource) => {
   if (!githubLogin.test(owner) || !githubRepository.test(controller)) {
-    throw new Error('GitHub discovery requires an owner login and controller repository.')
+    throw new Error('GitHub discovery requires a valid owner namespace.')
   }
 
   const namespace = readResponse(Owner, await github(`users/${owner}`), 'the selected owner')
@@ -213,25 +215,35 @@ const readOwner = async ({ owner, controller, github }: OrgSource) => {
   return namespace
 }
 
-const eligibleRepository = (repository: Repository, owner: typeof Owner.Type, controller: string) =>
+const eligibleRepository = (
+  repository: Repository,
+  owner: typeof Owner.Type,
+  controller: string | undefined,
+  requireMain = true,
+) =>
   repository.owner.id === owner.id &&
   repository.owner.type === owner.type &&
   String.toLowerCase(repository.owner.login) === String.toLowerCase(owner.login) &&
   String.toLowerCase(repository.full_name) ===
     String.toLowerCase(`${owner.login}/${repository.name}`) &&
-  String.toLowerCase(repository.full_name) !== String.toLowerCase(controller) &&
+  (controller === undefined ||
+    String.toLowerCase(repository.full_name) !== String.toLowerCase(controller)) &&
   repository.private &&
   repository.visibility === 'private' &&
   !repository.archived &&
   !repository.fork &&
   !repository.disabled &&
-  repository.default_branch === 'main'
+  (!requireMain || repository.default_branch === 'main')
 
-const parseConfig = (content: string, repository: Repository, notice?: Notice) => {
+export const parseOrgAppConfig = (
+  content: string,
+  repository?: Pick<Repository, 'name' | 'full_name'>,
+  notice?: Notice,
+) => {
   const values = new Map<string, string>()
 
   const skip = (reason: string) => {
-    notice?.(`Skipped ${repository.full_name}. ${reason}`)
+    notice?.(repository === undefined ? reason : `Skipped ${repository.full_name}. ${reason}`)
 
     return null
   }
@@ -265,7 +277,10 @@ const parseConfig = (content: string, repository: Repository, notice?: Notice) =
     return null
   }
 
-  if (project === undefined || project !== String.toLowerCase(repository.name)) {
+  if (
+    project === undefined ||
+    (repository !== undefined && project !== String.toLowerCase(repository.name))
+  ) {
     return skip('The appName-derived slug must match the repository name.')
   }
 
@@ -334,7 +349,7 @@ const readApp = async (github: OrgGitHub, repository: Repository, notice?: Notic
     return null
   }
 
-  const config = parseConfig(content, repository, notice)
+  const config = parseOrgAppConfig(content, repository, notice)
 
   return config === null ? null : { ...config, mainSha: commit.sha }
 }
@@ -371,23 +386,46 @@ const passedPush = async (github: OrgGitHub, repository: string, sha: string) =>
   )
 }
 
+const sourceRepositories = async (
+  github: OrgGitHub,
+  owner: typeof Owner.Type,
+  hint: OrgRepositoryHint | undefined,
+) => {
+  if (hint === undefined) {
+    const endpoint =
+      owner.type === 'Organization'
+        ? `orgs/${owner.login}/repos?type=private`
+        : 'user/repos?affiliation=owner&visibility=private'
+
+    return await readPages(github, `${endpoint}&sort=full_name&direction=asc`, RepositoryResponse)
+  }
+
+  if (!githubRepository.test(hint.repository) || !Schema.is(Id)(hint.repositoryId)) {
+    throw new Error('The repository event has an invalid repository identity.')
+  }
+
+  const response = await readOptional(github, `repos/${hint.repository}`)
+
+  if (response === null) {
+    return []
+  }
+
+  const repository = readResponse(RepositoryResponse, response, 'the event repository')
+
+  return repository.id === hint.repositoryId && repository.full_name === hint.repository
+    ? [repository]
+    : []
+}
+
 export const discoverOrgTargets = async (
   source: OrgSource,
   notice?: Notice,
+  hint?: OrgRepositoryHint,
 ): Promise<OrgTarget[]> => {
   const { controller, github } = source
   const owner = await readOwner(source)
 
-  const endpoint =
-    owner.type === 'Organization'
-      ? `orgs/${owner.login}/repos?type=private`
-      : 'user/repos?affiliation=owner&visibility=private'
-
-  const repositories = await readPages(
-    github,
-    `${endpoint}&sort=full_name&direction=asc`,
-    RepositoryResponse,
-  )
+  const repositories = await sourceRepositories(github, owner, hint)
 
   const targets: OrgTarget[] = []
   const seen = new Set<number>()
@@ -532,12 +570,26 @@ export const verifyOrgTarget = async (source: OrgSource, target: OrgTarget): Pro
   await verifiedRepository(source, target)
 }
 
-export const configureOrgRepository = async (
-  source: OrgSource,
-  target: OrgTarget,
+export const applyOrgRepositoryPreferences = async (
+  github: OrgGitHub,
+  response: unknown,
+  expected: OrgRepositoryHint,
+  requireMain = true,
 ): Promise<void> => {
-  const { github } = source
-  const { repository, response } = await verifiedRepository(source, target)
+  const repository = readResponse(
+    RepositoryResponse,
+    response,
+    'the private application repository',
+  )
+
+  if (
+    repository.id !== expected.repositoryId ||
+    repository.full_name !== expected.repository ||
+    !eligibleRepository(repository, repository.owner, undefined, requireMain)
+  ) {
+    throw new Error('GitHub returned a different or ineligible application repository.')
+  }
+
   const endpoint = `repos/${repository.full_name}`
   const workflowEndpoint = `${endpoint}/actions/permissions/workflow`
 
@@ -558,7 +610,10 @@ export const configureOrgRepository = async (
   }
 
   if (!baseline.can_approve_pull_request_reviews) {
-    await github(workflowEndpoint, 'PUT', { can_approve_pull_request_reviews: true })
+    await github(workflowEndpoint, 'PUT', {
+      default_workflow_permissions: baseline.default_workflow_permissions,
+      can_approve_pull_request_reviews: true,
+    })
     const permissions = await readPermissions()
 
     if (
@@ -568,4 +623,10 @@ export const configureOrgRepository = async (
       throw new Error('GitHub did not apply the selected workflow permissions.')
     }
   }
+}
+
+export const configureOrgRepository = async (source: OrgSource, target: OrgTarget) => {
+  const { response } = await verifiedRepository(source, target)
+
+  await applyOrgRepositoryPreferences(source.github, response, target)
 }

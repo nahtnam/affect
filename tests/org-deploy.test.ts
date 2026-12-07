@@ -1,8 +1,12 @@
 import { Array, Schema, String } from 'effect'
 import { describe, expect, it, vi } from 'vitest'
-import { reconcileOrgDeployments } from '../scripts/org-deploy'
-import { readOrgSecretStore } from '../scripts/org-env'
-import type { OrgGitHub } from '../scripts/org-source'
+import {
+  pendingOrgRepositories,
+  reconcileOrgDeployments,
+  scopedOrgValues,
+} from '../scripts/org-deploy'
+import type { OrgValueReader } from '../scripts/org-env'
+import type { OrgGitHub, OrgRepositoryHint } from '../scripts/org-source'
 
 const owner = { id: 1, login: 'owner', type: 'Organization' }
 const account = String.repeat(32)('a')
@@ -178,12 +182,14 @@ const fixture = (domain = 'sample.example.com', declarations?: string) => {
 
   const source = { owner: 'owner', controller: 'owner/controller', github }
 
+  const readValues: OrgValueReader = scopedOrgValues([], {})
+
   const settings = {
     accountId: account,
     cloudflareToken: 'fixture-cf',
     convexToken: 'fixture-convex',
     fingerprintKey: 'fixture-hmac',
-    appSecrets: readOrgSecretStore(undefined),
+    readValues,
     accessEmails: '',
   }
 
@@ -200,12 +206,48 @@ const fixture = (domain = 'sample.example.com', declarations?: string) => {
     cloudflare,
     notice,
     settings,
-    reconcile: (canStart?: () => boolean) =>
-      reconcileOrgDeployments(source, settings, dependencies, canStart),
+    source,
+    reconcile: (canStart?: () => boolean, hint?: OrgRepositoryHint) =>
+      reconcileOrgDeployments(source, settings, dependencies, canStart, hint),
   }
 }
 
 describe(reconcileOrgDeployments, () => {
+  it('queues a pending app once and leaves an already deployed app idle', async () => {
+    const { source, reconcile, cloudflare } = fixture()
+
+    await expect(pendingOrgRepositories(source)).resolves.toStrictEqual([
+      { repository: 'owner/sample-app', repositoryId: 22 },
+    ])
+    expect(cloudflare).not.toHaveBeenCalled()
+
+    await reconcile(undefined, { repository: 'owner/sample-app', repositoryId: 22 })
+    await expect(pendingOrgRepositories(source)).resolves.toStrictEqual([])
+  })
+
+  it('stops a misbound event before a provider call or app build', async () => {
+    const { reconcile, deploy, cloudflare } = fixture()
+
+    await reconcile(undefined, { repository: 'owner/sample-app', repositoryId: 23 })
+
+    expect(cloudflare).not.toHaveBeenCalled()
+    expect(deploy).not.toHaveBeenCalled()
+  })
+
+  it('scopes runner secrets to the exact mapped names across repository and stage', () => {
+    const read = scopedOrgValues(['APP_22_PRODUCTION_PAYMENT', 'APP_22_PREVIEW_PAYMENT'], {
+      AFFECT_APP_SECRET_0: 'fixture-prod',
+      AFFECT_APP_SECRET_1: 'fixture-preview',
+      AFFECT_APP_SECRET_2: 'fixture-unused',
+      CLOUDFLARE_API_TOKEN: 'fixture-provider',
+    })
+
+    expect(read(22, 'production', ['APP_PAYMENT'])).toStrictEqual({ APP_PAYMENT: 'fixture-prod' })
+    expect(read(22, 'preview', ['APP_PAYMENT'])).toStrictEqual({ APP_PAYMENT: 'fixture-preview' })
+    expect(read(23, 'production', ['APP_PAYMENT'])).toStrictEqual({ APP_PAYMENT: undefined })
+    expect(read(22, 'production', ['APP_UNUSED'])).toStrictEqual({ APP_UNUSED: undefined })
+  })
+
   it('deploys the first checked main push and same-repo PR without per-project enrollment', async () => {
     const { reconcile, deploy, github } = fixture()
 
@@ -264,13 +306,16 @@ describe(reconcileOrgDeployments, () => {
       '{"APP_PAYMENT":{"stages":["production"],"consumers":["convex","worker"]}}',
     )
 
-    settings.appSecrets = readOrgSecretStore(
-      '{"22":{"production":{"APP_PAYMENT":"fixture-first"}}}',
-    )
+    settings.readValues = scopedOrgValues(['APP_22_PRODUCTION_PAYMENT'], {
+      AFFECT_APP_SECRET_0: 'fixture-first',
+    })
     await reconcile()
     deploy.mockClear()
 
-    settings.appSecrets = readOrgSecretStore('{"22":{"production":{"APP_PAYMENT":"fixture-next"}}}')
+    settings.readValues = scopedOrgValues(['APP_22_PRODUCTION_PAYMENT'], {
+      AFFECT_APP_SECRET_0: 'fixture-next',
+      AFFECT_APP_SECRET_1: 'undeclared',
+    })
     await reconcile()
 
     const [target, stageEnv, bindings] = deploy.mock.calls[0] ?? []
@@ -304,10 +349,10 @@ describe(reconcileOrgDeployments, () => {
     expect(cloudflare).not.toHaveBeenCalled()
     expect(notice.mock.calls).toStrictEqual([
       [
-        `Failed owner/sample-app prod ${main}. Set AFFECT_APP_SECRETS["22"].production.APP_PAYMENT in the controller repository.`,
+        `Failed owner/sample-app prod ${main}. Set the APP_22_PRODUCTION_PAYMENT Actions secret in the deploy repository.`,
       ],
       [
-        `Failed owner/sample-app pr-7 ${preview}. Set AFFECT_APP_SECRETS["22"].preview.APP_PAYMENT in the controller repository.`,
+        `Failed owner/sample-app pr-7 ${preview}. Set the APP_22_PREVIEW_PAYMENT Actions secret in the deploy repository.`,
       ],
     ])
   })

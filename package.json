@@ -7,6 +7,7 @@
   ],
   "type": "module",
   "scripts": {
+    "infra:bootstrap": "bun --config=/dev/null --no-env-file scripts/org-bootstrap.ts",
     "infra:deploy": "bun --no-env-file scripts/alchemy-deploy.ts",
     "local:seed": "node scripts/local.ts seed",
     "local:reset": "node scripts/local.ts reset",
@@ -38,7 +39,8 @@
     "better-auth": "1.7.18",
     "convex": "1.49.0",
     "convex-helpers": "0.1.133",
-    "effect": "4.1.4"
+    "effect": "4.1.4",
+    "jose": "6.2.16"
   },
   "devDependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.87",
