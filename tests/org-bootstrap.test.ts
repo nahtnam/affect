@@ -501,6 +501,7 @@ describe('the private repository bootstrap command', () => {
 
     expect(test.run().stderr).toContain('HTTP 500')
     test.git(['update-ref', '-d', 'refs/remotes/origin/main'])
+    test.bareGit(['update-ref', 'refs/heads/another-branch', test.revision])
 
     expect(test.run()).toMatchObject({ status: 0, stderr: '' })
     expect(test.git(['rev-parse', '--abbrev-ref', '@{upstream}'])).toBe('origin/main')
@@ -509,6 +510,19 @@ describe('the private repository bootstrap command', () => {
         (call) => call['command'] === 'git' && String.includes('"push"')(encode(call)),
       )(test.requests()),
     ).toHaveLength(1)
+  })
+
+  it('applies the missing settings if the checked main was pushed separately after a failure', () => {
+    const test = fixture({ refusalOnce: true, relay: true })
+
+    expect(test.run().stderr).toContain('HTTP 409')
+    test.git(['push', '../server.git', 'main'])
+
+    expect(test.run()).toMatchObject({ status: 0, stderr: '' })
+    const current = decode(readFileSync(test.state, 'utf-8'))
+
+    expect(current['workflow']).toMatchObject({ can_approve_pull_request_reviews: true })
+    expect(current['variable']).toMatchObject({ value: 'https://relay.affect.workers.dev/github' })
   })
 
   it('preserves a concurrent main created after the empty-repository check', () => {

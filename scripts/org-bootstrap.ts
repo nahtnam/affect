@@ -584,17 +584,19 @@ const bootstrap = async (args: string[]) => {
       githubEnv,
     )
 
-    const pushed = checkpoint !== null && String.trim(refs.toString()) === `${revision}\t${mainRef}`
+    const pushed =
+      checkpoint !== null &&
+      Array.contains(String.split('\n')(refs.toString()), `${revision}\t${mainRef}`)
 
     if (!pushed && (refs.length !== 0 || hasOrigin)) {
       throw new Error('The new GitHub repository already has refs.')
     }
 
-    if (!pushed) {
-      await applyOrgRepositoryPreferences(github, response, { repository, repositoryId }, false)
-      await verifyRepository()
-      await configureRelay(endpoint, relay)
+    await applyOrgRepositoryPreferences(github, response, { repository, repositoryId }, false)
+    await verifyRepository()
+    await configureRelay(endpoint, relay)
 
+    if (!pushed) {
       runGit(
         [
           ...gitAuth,
