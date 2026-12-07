@@ -64,6 +64,9 @@ jobs:
           bun-version: '1.4.4'
           no-cache: true
       - run: bun install --frozen-lockfile --ignore-scripts --no-env-file
+      - name: Prepare Wrangler without deployment credentials
+        if: inputs.install_relay && inputs.event == '' && inputs.repository_id == ''
+        run: bunx wrangler@4.171.1 --version
       - name: Install the optional wake receiver
         if: inputs.install_relay && inputs.event == '' && inputs.repository_id == ''
         env:
@@ -84,7 +87,7 @@ jobs:
           writeFileSync(process.argv[2], JSON.stringify({ AFFECT_DISPATCH_TOKEN }));
           JS
           unset AFFECT_DISPATCH_TOKEN
-          bunx wrangler@4.171.1 deploy --config wrangler.affect-relay.jsonc \
+          bunx --no-install wrangler@4.171.1 deploy --config wrangler.affect-relay.jsonc \
             --name "affect-deploy-relay-${GITHUB_REPOSITORY_OWNER_ID}" \
             --var "AFFECT_DEPLOY_CONTROLLER:${GITHUB_REPOSITORY}" \
             --var "AFFECT_DEPLOY_OWNER_ID:${GITHUB_REPOSITORY_OWNER_ID}" \

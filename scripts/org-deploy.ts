@@ -883,6 +883,9 @@ const runActions = async () => {
     fingerprintKey: githubToken,
   }
 
+  // Leave room for both provider applies before the workflow's hard timeout.
+  const startDeadline = performance.now() + 20 * 60_000
+
   await reconcileOrgDeployments(
     source,
     settings,
@@ -921,7 +924,7 @@ const runActions = async () => {
         }
       },
     },
-    undefined,
+    () => performance.now() < startDeadline,
     hint,
   )
 }

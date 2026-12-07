@@ -382,6 +382,20 @@ describe(reconcileOrgDeployments, () => {
     expect(cloudflare).not.toHaveBeenCalled()
   })
 
+  it('picks up an unfinished preview after an earlier run reached its start deadline', async () => {
+    const { reconcile, deploy, source } = fixture()
+    const app = { repository: 'owner/sample-app', repositoryId: 22 }
+
+    await reconcile(() => deploy.mock.calls.length === 0, app)
+    expect(deploy.mock.calls[0]?.[0].stage).toBe('prod')
+    expect(deploy).toHaveBeenCalledOnce()
+    await expect(pendingOrgRepositories(source)).resolves.toStrictEqual([app])
+
+    await reconcile(undefined, app)
+    expect(deploy.mock.calls[1]?.[0].stage).toBe('pr-7')
+    await expect(pendingOrgRepositories(source)).resolves.toStrictEqual([])
+  })
+
   it('refuses a domain outside the controller account on both main and previews', async () => {
     const { reconcile, deploy, notice } = fixture('sample.not-example.com')
 
