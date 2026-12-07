@@ -1,4 +1,6 @@
 import { spawnSync } from 'node:child_process'
+import { lstatSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
 import { argv, env, stderr, stdout } from 'node:process'
 import { Array, Option, Schema, String } from 'effect'
 import { applyOrgRepositoryPreferences, parseOrgAppConfig } from './org-source'
@@ -23,6 +25,15 @@ const repositoryResponse = Schema.Struct({
 })
 
 const sha = Schema.String.check(Schema.isPattern(/^[a-f\d]{40}$/u))
+
+const checkpointJson = Schema.fromJsonString(
+  Schema.Struct({
+    repository: Schema.String,
+    repositoryId: id,
+    revision: sha,
+  }),
+)
+
 const mainRef = 'refs/heads/main'
 const readJson = Schema.decodeOption(Schema.fromJsonString(Schema.Json))
 const encodeJson = Schema.encodeOption(Schema.fromJsonString(Schema.Json))
@@ -201,6 +212,17 @@ const readRelay = async (owner: string) => {
   }
 }
 
+const readCheckpoint = (checkpointPath: string, entry: { isFile: () => boolean; size: number }) => {
+  if (!entry.isFile() || entry.size > 512) {
+    throw new Error('The local bootstrap record is invalid.')
+  }
+
+  return Option.getOrThrowWith(
+    Schema.decodeOption(checkpointJson)(readFileSync(checkpointPath, 'utf-8')),
+    () => new Error('The local bootstrap record is invalid.'),
+  )
+}
+
 const localConfig = () => {
   const branch = runGit(['symbolic-ref', 'HEAD'], 'Check out local main before bootstrapping.')
 
@@ -218,7 +240,17 @@ const localConfig = () => {
     '\n',
   )
 
-  if (Array.contains(remotes, 'origin')) {
+  const gitDirectory = String.trim(
+    runGit(['rev-parse', '--absolute-git-dir'], 'Could not locate the Git directory.').toString(),
+  )
+
+  const checkpointPath = path.join(gitDirectory, 'affect-bootstrap.json')
+
+  const entry = lstatSync(checkpointPath, { throwIfNoEntry: false })
+  const checkpoint = entry === undefined ? null : readCheckpoint(checkpointPath, entry)
+  const hasOrigin = Array.contains(remotes, 'origin')
+
+  if (hasOrigin && checkpoint === null) {
     throw new Error('This checkout already has an origin. Use a fresh checkout without an origin.')
   }
 
@@ -236,9 +268,9 @@ const localConfig = () => {
   const invalidConfig =
     'Commit literal appName and appDomain exports with a valid app name and hostname.'
 
-  const entry = runGit(['ls-tree', revision, '--', 'app-config.ts'], invalidConfig).toString()
+  const configEntry = runGit(['ls-tree', revision, '--', 'app-config.ts'], invalidConfig).toString()
 
-  if (!/^100(?:644|755) blob [a-f\d]{40}\tapp-config\.ts\n$/u.test(entry)) {
+  if (!/^100(?:644|755) blob [a-f\d]{40}\tapp-config\.ts\n$/u.test(configEntry)) {
     throw new Error(invalidConfig)
   }
 
@@ -262,7 +294,7 @@ const localConfig = () => {
     throw new Error(invalidConfig)
   }
 
-  return { ...app, revision }
+  return { ...app, revision, checkpoint, checkpointPath, hasOrigin }
 }
 
 const githubOwner = async (requestedOwner: string | undefined, revision: string) => {
@@ -312,18 +344,137 @@ const githubOwner = async (requestedOwner: string | undefined, revision: string)
   return owner
 }
 
-const requireNewRepository = async (endpoint: string, name: string) => {
+const readGitHubOptional = async (endpoint: string) => {
   try {
-    await github(endpoint)
+    return await github(endpoint)
   } catch (error) {
     if (Schema.is(GitHubRequestError)(error) && error.status === 404) {
-      return
+      return null
     }
 
     throw error
   }
+}
 
-  throw new Error(`GitHub repository ${name} already exists. Choose a new app name.`)
+const configureRelay = async (endpoint: string, relay: string | null) => {
+  if (relay === null) {
+    return
+  }
+
+  const variables = `${endpoint}/actions/variables`
+  const existing = await readGitHubOptional(`${variables}/${relayVariable}`)
+
+  if (existing === null) {
+    await github(variables, 'POST', { name: relayVariable, value: relay })
+  } else if (!Schema.is(Schema.Struct({ value: Schema.Literal(relay) }))(existing)) {
+    throw new Error('The existing deployment wake URL differs from the trusted repository setting.')
+  }
+}
+
+const verifyResumeCheckout = ({
+  checkpoint,
+  revision,
+  repository,
+  hasOrigin,
+  gitUrl,
+}: Pick<ReturnType<typeof localConfig>, 'checkpoint' | 'revision' | 'hasOrigin'> & {
+  repository: string
+  gitUrl: string
+}) => {
+  if (
+    checkpoint !== null &&
+    (checkpoint.repository !== repository || checkpoint.revision !== revision)
+  ) {
+    throw new Error('Resume bootstrap from the same repository name and local main commit.')
+  }
+
+  if (
+    hasOrigin &&
+    String.trim(
+      runGit(['remote', 'get-url', 'origin'], 'Could not verify local origin.').toString(),
+    ) !== gitUrl
+  ) {
+    throw new Error('The existing origin points to a different repository.')
+  }
+}
+
+const eligibleBootstrapRepository = async (
+  endpoint: string,
+  repository: string,
+  recovering: boolean,
+) => {
+  const existing = await readGitHubOptional(endpoint)
+
+  if (!recovering && existing !== null) {
+    throw new Error(`GitHub repository ${repository} already exists. Choose a new app name.`)
+  }
+
+  if (recovering && existing === null) {
+    throw new Error('The repository in the local bootstrap record is missing.')
+  }
+
+  return existing
+}
+
+const finishBootstrap = async ({
+  revision,
+  endpoint,
+  verifyRepository,
+  hasOrigin,
+  gitUrl,
+  checkpointPath,
+  pushed,
+}: {
+  revision: string
+  endpoint: string
+  verifyRepository: () => Promise<typeof repositoryResponse.Type>
+  hasOrigin: boolean
+  gitUrl: string
+  checkpointPath: string
+  pushed: boolean
+}) => {
+  const branch = readResponse(
+    Schema.Struct({
+      name: Schema.Literal('main'),
+      commit: Schema.Struct({ sha: Schema.Literal(revision) }),
+    }),
+    await github(`${endpoint}/branches/main`),
+    'the pushed main branch',
+  )
+
+  const current = await verifyRepository()
+
+  if (current.default_branch !== branch.name) {
+    await github(endpoint, 'PATCH', { default_branch: branch.name })
+    const updated = await verifyRepository()
+
+    if (updated.default_branch !== branch.name) {
+      throw new Error('GitHub did not set main as the default branch.')
+    }
+  }
+
+  if (!hasOrigin) {
+    runGit(['remote', 'add', 'origin', gitUrl], 'Could not install the new local origin.')
+  }
+
+  runGit(
+    ['remote', 'set-url', '--push', 'origin', gitUrl],
+    'Could not set the new origin push URL.',
+  )
+
+  if (pushed) {
+    runGit(
+      ['update-ref', 'refs/remotes/origin/main', revision],
+      'Could not restore the checked remote-tracking ref.',
+    )
+  }
+
+  runGit(
+    ['branch', '--set-upstream-to=origin/main', 'main'],
+    'Could not set local main to track origin/main.',
+  )
+
+  unlinkSync(checkpointPath)
 }
 
 const bootstrap = async (args: string[]) => {
@@ -333,12 +484,14 @@ const bootstrap = async (args: string[]) => {
     throw new Error('Usage: bun run infra:bootstrap [OWNER]')
   }
 
-  const { project, revision } = localConfig()
+  const { project, revision, checkpoint, checkpointPath, hasOrigin } = localConfig()
   const owner = await githubOwner(requestedOwner, revision)
   const repository = `${owner.login}/${project}`
   const endpoint = `repos/${repository}`
   const url = `https://github.com/${repository}`
   const gitUrl = `${url}.git`
+
+  verifyResumeCheckout({ checkpoint, revision, repository, hasOrigin, gitUrl })
 
   const remote = [
     '-c',
@@ -383,23 +536,37 @@ const bootstrap = async (args: string[]) => {
     throw new Error('Git rewrites the GitHub remote URL. Check your Git remote configuration.')
   }
 
-  await requireNewRepository(endpoint, repository)
+  const existing = await eligibleBootstrapRepository(endpoint, repository, checkpoint !== null)
   const relay = await readRelay(owner.login)
 
-  stdout.write(`Creating private ${url} from local main ${revision}.\n`)
+  stdout.write(
+    `${checkpoint === null ? 'Creating' : 'Resuming'} private ${url} from local main ${revision}.\n`,
+  )
 
   try {
-    const response = await github(
-      owner.type === 'Organization' ? `orgs/${owner.login}/repos` : 'user/repos',
-      'POST',
-      {
-        name: project,
-        private: true,
-        auto_init: false,
-      },
-    )
+    const response =
+      existing ??
+      (await github(
+        owner.type === 'Organization' ? `orgs/${owner.login}/repos` : 'user/repos',
+        'POST',
+        {
+          name: project,
+          private: true,
+          auto_init: false,
+        },
+      ))
 
     const { id: repositoryId } = readRepository(response)
+
+    if (checkpoint === null) {
+      const record = Option.getOrThrow(
+        Schema.encodeOption(checkpointJson)({ repository, repositoryId, revision }),
+      )
+
+      writeFileSync(checkpointPath, record, { mode: 0o600, flag: 'wx' })
+    } else if (checkpoint.repositoryId !== repositoryId) {
+      throw new Error('The GitHub repository no longer matches the bootstrap record.')
+    }
 
     const verifyRepository = async () => {
       const current = readRepository(await github(endpoint))
@@ -411,72 +578,53 @@ const bootstrap = async (args: string[]) => {
       return current
     }
 
-    await applyOrgRepositoryPreferences(github, response, { repository, repositoryId }, false)
-    await verifyRepository()
-
-    if (relay !== null) {
-      await github(`${endpoint}/actions/variables`, 'POST', { name: relayVariable, value: relay })
-    }
-
     const refs = runGit(
       [...gitAuth, ...remote, 'ls-remote', '--refs', 'origin'],
       'Could not verify that the new GitHub repository is empty.',
       githubEnv,
     )
 
-    if (refs.length !== 0) {
+    const pushed = checkpoint !== null && String.trim(refs.toString()) === `${revision}\t${mainRef}`
+
+    if (!pushed && (refs.length !== 0 || hasOrigin)) {
       throw new Error('The new GitHub repository already has refs.')
     }
 
-    runGit(
-      [
-        ...gitAuth,
-        ...remote,
-        'push',
-        '--no-follow-tags',
-        '--recurse-submodules=no',
-        `--force-with-lease=${mainRef}:`,
-        'origin',
-        `${revision}:${mainRef}`,
-      ],
-      'Could not push the checked local main into the empty GitHub repository.',
-      githubEnv,
-    )
+    if (!pushed) {
+      await applyOrgRepositoryPreferences(github, response, { repository, repositoryId }, false)
+      await verifyRepository()
+      await configureRelay(endpoint, relay)
 
-    const branch = readResponse(
-      Schema.Struct({
-        name: Schema.Literal('main'),
-        commit: Schema.Struct({ sha: Schema.Literal(revision) }),
-      }),
-      await github(`${endpoint}/branches/main`),
-      'the pushed main branch',
-    )
-
-    const current = await verifyRepository()
-
-    if (current.default_branch !== branch.name) {
-      await github(endpoint, 'PATCH', { default_branch: branch.name })
-      const updated = await verifyRepository()
-
-      if (updated.default_branch !== branch.name) {
-        throw new Error('GitHub did not set main as the default branch.')
-      }
+      runGit(
+        [
+          ...gitAuth,
+          ...remote,
+          'push',
+          '--no-follow-tags',
+          '--recurse-submodules=no',
+          `--force-with-lease=${mainRef}:`,
+          'origin',
+          `${revision}:${mainRef}`,
+        ],
+        'Could not push the checked local main into the empty GitHub repository.',
+        githubEnv,
+      )
     }
 
-    runGit(['remote', 'add', 'origin', gitUrl], 'Could not install the new local origin.')
-    runGit(
-      ['remote', 'set-url', '--push', 'origin', gitUrl],
-      'Could not set the new origin push URL.',
-    )
-    runGit(
-      ['branch', '--set-upstream-to=origin/main', 'main'],
-      'Could not set local main to track origin/main.',
-    )
+    await finishBootstrap({
+      revision,
+      endpoint,
+      verifyRepository,
+      hasOrigin,
+      gitUrl,
+      checkpointPath,
+      pushed,
+    })
   } catch (error) {
     const reason = error instanceof Error ? error.message : 'Bootstrap stopped.'
 
     throw new Error(
-      `${reason} Inspect ${url} before completing setup manually. Bootstrap requires a new repository.`,
+      `${reason} Inspect ${url}. After fixing the issue, rerun bootstrap from this checkout and the same main commit.`,
       { cause: error },
     )
   }

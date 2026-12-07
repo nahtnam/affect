@@ -20,6 +20,8 @@ type FixtureOptions = {
   defaultBranch?: string
   existing?: boolean
   refusal?: boolean
+  refusalOnce?: boolean
+  branchReadFailure?: boolean
   race?: boolean
   wrongRepository?: boolean
   oauthScopes?: string
@@ -161,7 +163,9 @@ if (endpoint === 'user') {
 } else if (endpoint === endpointRepo + '/actions/permissions/workflow' && method === 'GET') {
   reply(200, current.workflow);
 } else if (endpoint === endpointRepo + '/actions/permissions/workflow' && method === 'PUT') {
-  if (options.refusal) {
+  if (options.refusal || (options.refusalOnce && !current.refused)) {
+    current.refused = true;
+    fs.writeFileSync(state, JSON.stringify(current));
     reply(409, {});
   } else {
     Object.assign(current.workflow, body);
@@ -170,11 +174,21 @@ if (endpoint === 'user') {
   }
 } else if (endpoint === endpointRepo + '/branches/main' && method === 'GET') {
   const branch = spawnSync(realGit, ['--git-dir', server, 'rev-parse', '--verify', 'refs/heads/main'], {encoding: 'utf8'});
-  branch.status === 0 ? reply(200, {name: 'main', commit: {sha: branch.stdout.trim()}}) : reply(404, {});
+  if (options.branchReadFailure && !current.branchReadFailed) {
+    current.branchReadFailed = true;
+    fs.writeFileSync(state, JSON.stringify(current));
+    reply(500, {});
+  } else {
+    branch.status === 0 ? reply(200, {name: 'main', commit: {sha: branch.stdout.trim()}}) : reply(404, {});
+  }
 } else if (endpoint === 'repos/' + owner + '/affect/actions/variables/AFFECT_DEPLOY_RELAY_URL' && method === 'GET') {
   options.relay ? reply(200, {value: 'https://relay.affect.workers.dev/github'}) : reply(404, {});
 } else if (endpoint === endpointRepo + '/actions/variables' && method === 'POST') {
+  current.variable = body;
+  fs.writeFileSync(state, JSON.stringify(current));
   reply(201);
+} else if (endpoint === endpointRepo + '/actions/variables/AFFECT_DEPLOY_RELAY_URL' && method === 'GET') {
+  current.variable ? reply(200, current.variable) : reply(404, {});
 } else {
   reply(500, {});
 }
@@ -205,7 +219,7 @@ if (endpoint === 'user') {
         )
       : []
 
-  return { bareGit, git, gitUrl, repo, repository, revision, requests, run }
+  return { bareGit, git, gitUrl, repo, repository, revision, requests, run, state }
 }
 
 describe('the private repository bootstrap command', () => {
@@ -294,6 +308,7 @@ describe('the private repository bootstrap command', () => {
           auto_init: false,
         },
       },
+      { command: 'git', args: [...gitTransportArgs, 'ls-remote', '--refs', 'origin'] },
       {
         command: 'gh',
         endpoint: `repos/${test.repository}/actions/permissions/workflow`,
@@ -327,7 +342,6 @@ describe('the private repository bootstrap command', () => {
         method: 'GET',
       },
       { command: 'gh', endpoint: `repos/${test.repository}`, method: 'GET' },
-      { command: 'git', args: [...gitTransportArgs, 'ls-remote', '--refs', 'origin'] },
       {
         command: 'git',
         args: [
@@ -440,10 +454,62 @@ describe('the private repository bootstrap command', () => {
       expect(run.status).toBe(1)
       expect(run.stderr).toContain(diagnostic)
       expect(run.stderr).toContain(`Inspect https://github.com/${test.repository}`)
-      expect(test.requests()).not.toContainEqual(expect.objectContaining({ command: 'git' }))
+      expect(
+        Array.some<Schema.JsonObject>(
+          (call) => call['command'] === 'git' && String.includes('"push"')(encode(call)),
+        )(test.requests()),
+      ).toBeFalsy()
       expect(test.git(['remote'])).toBe('')
     },
   )
+
+  it('retries the original empty repository after a settings failure without creating another', () => {
+    const test = fixture({ refusalOnce: true })
+
+    expect(test.run().stderr).toContain('HTTP 409')
+    expect(test.run()).toMatchObject({ status: 0, stderr: '' })
+    expect(test.bareGit(['show-ref'])).toBe(`${test.revision} refs/heads/main`)
+    expect(
+      Array.filter<Schema.JsonObject>((call) => call['endpoint'] === 'user/repos')(test.requests()),
+    ).toHaveLength(1)
+    expect(existsSync(path.join(test.repo, '.git', 'affect-bootstrap.json'))).toBeFalsy()
+  })
+
+  it('refuses a replacement with the same name before any new write', () => {
+    const test = fixture({ refusalOnce: true })
+
+    expect(test.run().status).toBe(1)
+    const current = decode(readFileSync(test.state, 'utf-8'))
+    const repository = Schema.decodeUnknownSync(Schema.JsonObject)(current['created'])
+    writeFileSync(test.state, encode({ ...current, created: { ...repository, id: 6 } }))
+    const before = test.requests().length
+
+    expect(test.run().stderr).toContain('no longer matches')
+    expect(test.requests().slice(before)).toStrictEqual([
+      { command: 'gh', endpoint: 'user', method: 'GET' },
+      { command: 'gh', endpoint: `repos/${test.repository}`, method: 'GET' },
+      {
+        command: 'gh',
+        endpoint: 'repos/octocat/affect/actions/variables/AFFECT_DEPLOY_RELAY_URL',
+        method: 'GET',
+      },
+    ])
+  })
+
+  it('finishes local tracking when the checked main already reached the original repository', () => {
+    const test = fixture({ branchReadFailure: true, relay: true })
+
+    expect(test.run().stderr).toContain('HTTP 500')
+    test.git(['update-ref', '-d', 'refs/remotes/origin/main'])
+
+    expect(test.run()).toMatchObject({ status: 0, stderr: '' })
+    expect(test.git(['rev-parse', '--abbrev-ref', '@{upstream}'])).toBe('origin/main')
+    expect(
+      Array.filter<Schema.JsonObject>(
+        (call) => call['command'] === 'git' && String.includes('"push"')(encode(call)),
+      )(test.requests()),
+    ).toHaveLength(1)
+  })
 
   it('preserves a concurrent main created after the empty-repository check', () => {
     const test = fixture({ race: true })
