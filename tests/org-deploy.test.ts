@@ -1,4 +1,4 @@
-import { Array, Schema, String } from 'effect'
+import { Array, Record, Schema, String } from 'effect'
 import { describe, expect, it, vi } from 'vitest'
 import {
   pendingOrgRepositories,
@@ -31,15 +31,16 @@ const fixture = (domain = 'sample.example.com', declarations?: string) => {
     fork: false,
     disabled: false,
     default_branch: 'main',
-    has_issues: false,
+    has_issues: true,
     has_wiki: false,
     has_projects: false,
-    allow_merge_commit: false,
-    allow_rebase_merge: false,
+    allow_merge_commit: true,
+    allow_rebase_merge: true,
     allow_squash_merge: true,
   }
 
   const base = `repos/${repo.full_name}`
+  const permissions = `${base}/actions/permissions/workflow`
   const manifest = `${base}/contents/.affect/env.json?ref=${main}`
   const actor = { id: 14 }
   const contents = `export const appName = 'Sample app'\nexport const appDomain = '${domain}'\n`
@@ -71,8 +72,8 @@ const fixture = (domain = 'sample.example.com', declarations?: string) => {
     ],
     [`${base}/pulls/7`, pr],
     [
-      `${base}/actions/permissions/workflow`,
-      { default_workflow_permissions: 'read', can_approve_pull_request_reviews: true },
+      permissions,
+      { default_workflow_permissions: 'read', can_approve_pull_request_reviews: false },
     ],
     [`${base}/deployments?sha=${main}&environment=affect-prod&per_page=10`, []],
     [`${base}/deployments?sha=${preview}&environment=affect-pr-7&per_page=10`, []],
@@ -101,6 +102,23 @@ const fixture = (domain = 'sample.example.com', declarations?: string) => {
   }
 
   const github = vi.fn<OrgGitHub>((endpoint, method, data) => {
+    if (method === 'PATCH' && endpoint === base) {
+      const updated = Record.fromEntries([
+        ...Record.toEntries(repo),
+        ...Record.toEntries(data ?? {}),
+      ])
+
+      responses.set(base, updated)
+
+      return Promise.resolve(updated)
+    }
+
+    if (method === 'PUT' && endpoint === permissions) {
+      responses.set(permissions, data)
+
+      return Promise.resolve(undefined)
+    }
+
     if (method === 'POST' && endpoint === `${base}/deployments`) {
       const sha = data?.['ref']
       const environment = data?.['environment']
@@ -248,14 +266,14 @@ describe(reconcileOrgDeployments, () => {
     expect(read(22, 'production', ['APP_UNUSED'])).toStrictEqual({ APP_UNUSED: undefined })
   })
 
-  it('deploys the first checked main push and same-repo PR without per-project enrollment', async () => {
+  it('configures a fresh repo and deploys its checked main push and same-repo PR', async () => {
     const { reconcile, deploy, github } = fixture()
 
     await reconcile()
 
     const [production, pull] = deploy.mock.calls
 
-    expect(production?.[0]).toStrictEqual({
+    const productionTarget = {
       repository: 'owner/sample-app',
       repositoryId: 22,
       stage: 'prod',
@@ -263,8 +281,12 @@ describe(reconcileOrgDeployments, () => {
       mainSha: main,
       project: 'sample-app',
       domain: 'sample.example.com',
-    })
-    expect(pull?.[0]).toStrictEqual({ ...production?.[0], stage: 'pr-7', sha: preview })
+    }
+
+    expect([production?.[0], pull?.[0]]).toStrictEqual([
+      productionTarget,
+      { ...productionTarget, stage: 'pr-7', sha: preview },
+    ])
 
     const stageSettings = {
       AFFECT_CLOUDFLARE_ZONE: 'example.com',
@@ -287,6 +309,30 @@ describe(reconcileOrgDeployments, () => {
 
     await reconcile()
     expect(deploy).toHaveBeenCalledTimes(2)
+
+    const settingsWrites = Array.filter<Parameters<OrgGitHub>>(
+      ([, method]) => method === 'PATCH' || method === 'PUT',
+    )(github.mock.calls)
+
+    expect(settingsWrites).toStrictEqual([
+      [
+        'repos/owner/sample-app',
+        'PATCH',
+        {
+          allow_merge_commit: false,
+          allow_rebase_merge: false,
+          allow_squash_merge: true,
+          has_issues: false,
+          has_projects: false,
+          has_wiki: false,
+        },
+      ],
+      [
+        'repos/owner/sample-app/actions/permissions/workflow',
+        'PUT',
+        { default_workflow_permissions: 'read', can_approve_pull_request_reviews: true },
+      ],
+    ])
   })
 
   it('keeps a scheduled repeat idle when both checked heads already deployed', async () => {

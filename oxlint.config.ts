@@ -50,6 +50,7 @@ export default defineConfig({
         'scripts/build-worker-artifact.ts',
         'tests/alchemy-ci-apply.test.ts',
         'tests/alchemy-launcher.test.ts',
+        'tests/configure-deploy.test.ts',
         'tests/org-sandbox.test.ts',
         'tests/org-bootstrap.test.ts',
         'tests/org-relay.test.ts',
