@@ -1,6 +1,6 @@
 import { String } from 'effect'
 import { describe, expect, it } from 'vitest'
-import { alchemyPreviewEmails, alchemyTarget, previewIngressIssue } from '../scripts/alchemy-target'
+import { alchemyPreviewEmails, alchemyTarget, workerIngressIssue } from '../scripts/alchemy-target'
 
 const baseSettings = {
   AFFECT_GITHUB_OWNER: 'example-org',
@@ -15,28 +15,43 @@ const settings = {
   AFFECT_WORKERS_SUBDOMAIN: 'example-account',
 }
 
-const targetFor = (overrides: NodeJS.ProcessEnv = {}) => {
-  const target = alchemyTarget({
+const targetFor = (overrides: NodeJS.ProcessEnv = {}, stage = 'pr-123') =>
+  alchemyTarget({
     project: 'my-app',
-    stage: 'pr-123',
+    stage,
     env: { ...settings, ...overrides },
   })
 
-  if (target.production) {
-    throw new Error('Expected a preview target.')
-  }
-
-  return target
-}
-
-describe('Alchemy preview ingress', () => {
+describe('Alchemy Worker ingress', () => {
   const flags = { enabled: false, previews_enabled: false }
 
   const issue = (
     target: ReturnType<typeof targetFor>,
     workersDev = flags,
-    domains: Parameters<typeof previewIngressIssue>[0]['domains'] = [],
-  ) => previewIngressIssue({ target, workersDev, domains })
+    domains: Parameters<typeof workerIngressIssue>[0]['domains'] = [],
+  ) => workerIngressIssue({ target, workersDev, domains })
+
+  it('accepts fresh production Workers and unchanged production hostnames', () => {
+    const custom = targetFor({}, 'prod')
+    const workersDev = targetFor({ AFFECT_PRODUCTION_HOST: 'workers.dev' }, 'prod')
+
+    expect(issue(custom)).toBeNull()
+    expect(issue(custom, flags, [{ hostname: 'my-app.example.com' }])).toBeNull()
+    expect(issue(workersDev)).toBeNull()
+    expect(issue(workersDev, { ...flags, enabled: true })).toBeNull()
+  })
+
+  it('blocks replacing a production hostname in either direction', () => {
+    const custom = targetFor({}, 'prod')
+    const workersDev = targetFor({ AFFECT_PRODUCTION_HOST: 'workers.dev' }, 'prod')
+
+    expect(issue(custom, { ...flags, enabled: true })).toContain(
+      'Retire the existing production hostname',
+    )
+    expect(issue(workersDev, flags, [{ hostname: 'my-app.example.com' }])).toContain(
+      'Retire the existing production hostname',
+    )
+  })
 
   it('accepts a fresh Worker or an unchanged expected stable workers.dev route', () => {
     const target = targetFor()
@@ -76,14 +91,18 @@ describe('Alchemy preview ingress', () => {
 })
 
 describe('Alchemy deployment target', () => {
-  it('derives the production destinations from the project slug', () => {
-    expect(alchemyTarget({ project: 'my-app', stage: 'prod', env: settings })).toMatchObject({
+  it.each([undefined, 'custom'])('uses the custom production zone with selector %s', (host) => {
+    expect(targetFor({ AFFECT_PRODUCTION_HOST: host }, 'prod')).toMatchObject({
       production: true,
       repository: 'example-org/my-app',
       worker: 'my-app',
       hostname: 'my-app.example.com',
       origin: 'https://my-app.example.com',
       mailDomain: 'mail.my-app.example.com',
+      mailZone: {
+        zone: settings.AFFECT_CLOUDFLARE_ZONE,
+        zoneId: settings.AFFECT_CLOUDFLARE_ZONE_ID,
+      },
       routing: {
         kind: 'custom',
         zone: settings.AFFECT_CLOUDFLARE_ZONE,
@@ -93,14 +112,41 @@ describe('Alchemy deployment target', () => {
     })
   })
 
-  it('requires a zone and ID for production even with a workers.dev subdomain', () => {
+  it('accepts workers.dev for the production site and derives email from the configured zone', () => {
+    expect(targetFor({ AFFECT_PRODUCTION_HOST: 'workers.dev' }, 'prod')).toMatchObject({
+      production: true,
+      worker: 'my-app',
+      hostname: 'my-app.example-account.workers.dev',
+      origin: 'https://my-app.example-account.workers.dev',
+      mailDomain: 'mail.my-app.example.com',
+      mailZone: {
+        zone: settings.AFFECT_CLOUDFLARE_ZONE,
+        zoneId: settings.AFFECT_CLOUDFLARE_ZONE_ID,
+      },
+      routing: { kind: 'workers.dev', subdomain: 'example-account' },
+      previewAccess: undefined,
+    })
+  })
+
+  it.each(['AFFECT_CLOUDFLARE_ZONE', 'AFFECT_CLOUDFLARE_ZONE_ID'])(
+    'requires %s for production email with a workers.dev site',
+    (key) => {
+      expect(() =>
+        targetFor({ AFFECT_PRODUCTION_HOST: 'workers.dev', [key]: undefined }, 'prod'),
+      ).toThrow(key)
+    },
+  )
+
+  it('rejects an unknown production host selector', () => {
+    expect(() => targetFor({ AFFECT_PRODUCTION_HOST: 'example.com' }, 'prod')).toThrow(
+      'AFFECT_PRODUCTION_HOST',
+    )
+  })
+
+  it('requires a workers.dev account label when it is selected for production', () => {
     expect(() =>
-      alchemyTarget({
-        project: 'my-app',
-        stage: 'prod',
-        env: { ...baseSettings, AFFECT_WORKERS_SUBDOMAIN: 'example-account' },
-      }),
-    ).toThrow('AFFECT_CLOUDFLARE_ZONE')
+      targetFor({ AFFECT_PRODUCTION_HOST: 'workers.dev', AFFECT_WORKERS_SUBDOMAIN: ' ' }, 'prod'),
+    ).toThrow('AFFECT_WORKERS_SUBDOMAIN')
   })
 
   it('defaults to workers.dev and Cloudflare Access even with an ambient zone', () => {

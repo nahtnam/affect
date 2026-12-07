@@ -37,7 +37,13 @@ export const alchemyInvocation = (args: readonly string[]) => {
     throw new Error('Usage: bun run infra:deploy <prod|pr-123>')
   }
 
-  return { project: configuredAlchemyProject(), stage }
+  const project = configuredAlchemyProject()
+
+  if (!Schema.is(slug)(project)) {
+    throw new Error('Invalid project slug derived from app-config.ts.')
+  }
+
+  return { project, stage }
 }
 
 export const alchemyPreviewEmails = (input: string | undefined) => {
@@ -58,28 +64,18 @@ const Target = Schema.Struct({
   teamId: Schema.String.check(Schema.isPattern(/^[1-9]\d*$/u)),
 })
 
-const customRouting = (env: NodeJS.ProcessEnv) => {
+const configuredZone = (env: NodeJS.ProcessEnv, purpose: string) => {
   const zoneName = env['AFFECT_CLOUDFLARE_ZONE']
   const zoneId = env['AFFECT_CLOUDFLARE_ZONE_ID']
 
   if (!Schema.is(zone)(zoneName) || !Schema.is(cloudflareId)(zoneId)) {
-    throw new Error('Custom routing requires AFFECT_CLOUDFLARE_ZONE and AFFECT_CLOUDFLARE_ZONE_ID.')
+    throw new Error(`${purpose} requires AFFECT_CLOUDFLARE_ZONE and AFFECT_CLOUDFLARE_ZONE_ID.`)
   }
 
-  return { kind: 'custom' as const, zone: zoneName, zoneId }
+  return { zone: zoneName, zoneId }
 }
 
-const previewRouting = (env: NodeJS.ProcessEnv) => {
-  const host = env['AFFECT_PREVIEW_HOST'] ?? 'workers.dev'
-
-  if (host === 'custom') {
-    return customRouting(env)
-  }
-
-  if (host !== 'workers.dev') {
-    throw new Error('AFFECT_PREVIEW_HOST must be workers.dev or custom.')
-  }
-
+const workersDevRouting = (env: NodeJS.ProcessEnv) => {
   const subdomain = env['AFFECT_WORKERS_SUBDOMAIN']
 
   if (!Schema.is(dnsLabel)(subdomain)) {
@@ -88,6 +84,25 @@ const previewRouting = (env: NodeJS.ProcessEnv) => {
 
   return { kind: 'workers.dev' as const, subdomain: String.toLowerCase(subdomain) }
 }
+
+const previewRouting = (env: NodeJS.ProcessEnv) => {
+  const host = env['AFFECT_PREVIEW_HOST'] ?? 'workers.dev'
+
+  if (host === 'custom') {
+    return { kind: 'custom' as const, ...configuredZone(env, 'Custom routing') }
+  }
+
+  if (host !== 'workers.dev') {
+    throw new Error('AFFECT_PREVIEW_HOST must be workers.dev or custom.')
+  }
+
+  return workersDevRouting(env)
+}
+
+const workerHostname = (worker: string, routing: ReturnType<typeof previewRouting>) =>
+  routing.kind === 'custom'
+    ? `${worker}.${routing.zone}`
+    : `${worker}.${routing.subdomain}.workers.dev`
 
 const previewAccess = (env: NodeJS.ProcessEnv) => {
   const emails = env['AFFECT_PREVIEW_EMAILS']
@@ -146,8 +161,18 @@ export const alchemyTarget = ({
   }
 
   if (production) {
-    const routing = customRouting(env)
-    const hostname = `${target.project}.${routing.zone}`
+    const host = env['AFFECT_PRODUCTION_HOST'] ?? 'custom'
+
+    if (host !== 'custom' && host !== 'workers.dev') {
+      throw new Error('AFFECT_PRODUCTION_HOST must be workers.dev or custom.')
+    }
+
+    const mailZone = configuredZone(env, 'Production email')
+
+    const routing =
+      host === 'custom' ? { kind: 'custom' as const, ...mailZone } : workersDevRouting(env)
+
+    const hostname = workerHostname(target.project, routing)
 
     return {
       ...common,
@@ -156,7 +181,8 @@ export const alchemyTarget = ({
       worker: target.project,
       hostname,
       origin: `https://${hostname}`,
-      mailDomain: `mail.${target.project}.${routing.zone}`,
+      mailZone,
+      mailDomain: `mail.${target.project}.${mailZone.zone}`,
       previewAccess: undefined,
       previewRecipients: [],
     }
@@ -165,11 +191,7 @@ export const alchemyTarget = ({
   const worker = `${target.project}-${target.stage}`
   const routing = previewRouting(env)
   const access = previewAccess(env)
-
-  const hostname =
-    routing.kind === 'custom'
-      ? `${worker}.${routing.zone}`
-      : `${worker}.${routing.subdomain}.workers.dev`
+  const hostname = workerHostname(worker, routing)
 
   return {
     ...common,
@@ -184,28 +206,31 @@ export const alchemyTarget = ({
   }
 }
 
-type PreviewDomain = { hostname: string; previews_enabled?: boolean | undefined }
+type WorkerDomain = { hostname: string; previews_enabled?: boolean | undefined }
 
-export const previewIngressIssue = ({
+export const workerIngressIssue = ({
   target,
   workersDev,
   domains,
 }: {
-  target: Extract<ReturnType<typeof alchemyTarget>, { production: false }>
+  target: ReturnType<typeof alchemyTarget>
   workersDev: { enabled: boolean; previews_enabled: boolean }
-  domains: readonly PreviewDomain[]
+  domains: readonly WorkerDomain[]
 }) => {
   if (
     (target.routing.kind === 'custom' && workersDev.enabled) ||
-    Array.some<PreviewDomain>((domain) => domain.hostname !== target.hostname)(domains)
+    Array.some<WorkerDomain>((domain) => domain.hostname !== target.hostname)(domains)
   ) {
-    return 'Retire the existing preview hostname before moving this Worker to a different host.'
+    const deployment = target.production ? 'production' : 'preview'
+
+    return `Retire the existing ${deployment} hostname before moving this Worker to a different host.`
   }
 
   if (
+    !target.production &&
     target.previewAccess.kind !== 'public' &&
     (workersDev.previews_enabled ||
-      Array.some<PreviewDomain>((domain) => domain.previews_enabled === true)(domains))
+      Array.some<WorkerDomain>((domain) => domain.previews_enabled === true)(domains))
   ) {
     return 'Disable existing alternate preview URLs before publishing an Access-protected preview.'
   }

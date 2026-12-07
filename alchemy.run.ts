@@ -13,7 +13,7 @@ import { alchemyBindings, readAlchemyEnv } from './scripts/alchemy-env'
 import {
   alchemyTarget,
   configuredAlchemyProject,
-  previewIngressIssue,
+  workerIngressIssue,
 } from './scripts/alchemy-target'
 
 const project = configuredAlchemyProject()
@@ -40,7 +40,7 @@ const managedEmail = Effect.gen(function* managedEmail() {
   }
 
   const sender = yield* Cloudflare.Email.SendingSubdomain('Mail', {
-    zoneId: target.routing.zoneId,
+    zoneId: target.mailZone.zoneId,
     name: target.mailDomain,
     previewEnabled: false,
   }).pipe(Alchemy.RemovalPolicy.retain())
@@ -130,22 +130,36 @@ const readCloudflare = Effect.fnUntraced(function* readCloudflare(path: string) 
   return { status: response.status, body }
 })
 
+const verifyZone = Effect.fnUntraced(function* verifyZone({
+  zone,
+  zoneId,
+}: {
+  zone: string
+  zoneId: string
+}) {
+  const observed = yield* Cloudflare.Zone.findZoneByName({
+    accountId: target.accountId,
+    name: zone,
+  })
+
+  if (observed?.id !== zoneId) {
+    return yield* Effect.die(
+      new Error('Cloudflare did not confirm the configured DNS zone for this account.'),
+    )
+  }
+
+  return yield* Effect.void
+})
+
 const verifyRouting = Effect.gen(function* verifyRouting() {
   const { routing } = target
 
   if (routing.kind === 'custom') {
-    const zone = yield* Cloudflare.Zone.findZoneByName({
-      accountId: target.accountId,
-      name: routing.zone,
-    })
+    return yield* verifyZone(routing)
+  }
 
-    if (zone?.id !== routing.zoneId) {
-      return yield* Effect.die(
-        new Error('Cloudflare did not confirm the configured DNS zone for this account.'),
-      )
-    }
-
-    return yield* Effect.void
+  if (target.production) {
+    yield* verifyZone(target.mailZone)
   }
 
   const { status, body } = yield* readCloudflare('workers/subdomain')
@@ -172,11 +186,7 @@ const verifyRouting = Effect.gen(function* verifyRouting() {
   return yield* Effect.void
 }).pipe(Effect.timeout('10 seconds'), Effect.orDie)
 
-const verifyPreviewIngress = Effect.gen(function* verifyPreviewIngress() {
-  if (target.production) {
-    return yield* Effect.void
-  }
-
+const verifyWorkerIngress = Effect.gen(function* verifyWorkerIngress() {
   const [routes, script] = yield* Effect.all(
     [
       readCloudflare(`workers/domains?service=${target.worker}`),
@@ -222,14 +232,14 @@ const verifyPreviewIngress = Effect.gen(function* verifyPreviewIngress() {
     (domains.value.result_info?.total_pages ?? 1) > 1 ||
     (!absent && (script.status !== 200 || Option.isNone(flags)))
   ) {
-    return yield* Effect.die(new Error('Cloudflare did not confirm the existing preview routes.'))
+    return yield* Effect.die(new Error('Cloudflare did not confirm the existing Worker routes.'))
   }
 
   const existingFlags = absent
     ? { enabled: false, previews_enabled: false }
     : Option.getOrThrow(flags).result
 
-  const issue = previewIngressIssue({
+  const issue = workerIngressIssue({
     target,
     workersDev: existingFlags,
     domains: domains.value.result,
@@ -355,7 +365,7 @@ export default Alchemy.Stack(
 
     yield* verifyTeam
     yield* verifyRouting
-    yield* verifyPreviewIngress
+    yield* verifyWorkerIngress
 
     if (target.production) {
       yield* GitHub.Repository('Repository', {
@@ -363,6 +373,7 @@ export default Alchemy.Stack(
         name: target.project,
         visibility: 'private',
         description: target.repositoryDescription,
+        hasIssues: false,
         hasProjects: false,
         hasWiki: false,
         defaultBranch: 'main',

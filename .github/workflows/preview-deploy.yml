@@ -1,6 +1,16 @@
 name: Preview deploy
 
 on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Same-repository pull request number
+        required: true
+        type: string
+      reviewed_sha:
+        description: Full commit SHA the environment reviewer must approve
+        required: true
+        type: string
   workflow_call:
     inputs:
       pr_number:

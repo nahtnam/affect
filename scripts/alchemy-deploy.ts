@@ -5,20 +5,26 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 import { argv, env, execPath, stderr, stdout } from 'node:process'
 import { setImmediate as yieldToSignals, setTimeout as sleep } from 'node:timers/promises'
-import { Array, Effect, Option, Record, Schema, String, pipe } from 'effect'
+import { Array, Effect, Equal, HashSet, Option, Record, Schema, String, pipe } from 'effect'
 import { parseEnv } from 'node:util'
 
 import { readTrustedPreview, validateTrustedPreviewSettings } from './alchemy-ci'
 import { alchemyEnvKeys, readAlchemyEnv } from './alchemy-env'
 import { AlchemyShutdownUnconfirmedError, withAlchemyLocks } from './alchemy-lock'
 import { verifyPreviewSource, verifyPushCheck } from './alchemy-source'
-import { alchemyInvocation, alchemyTarget, configuredAlchemyProject } from './alchemy-target'
+import {
+  alchemyInvocation,
+  alchemyPreviewEmails,
+  alchemyTarget,
+  configuredAlchemyProject,
+} from './alchemy-target'
 
 const configKeys = [
   'AFFECT_GITHUB_OWNER',
   'AFFECT_CLOUDFLARE_ZONE',
   'AFFECT_CLOUDFLARE_ZONE_ID',
   'AFFECT_CONVEX_TEAM_ID',
+  'AFFECT_PRODUCTION_HOST',
   'AFFECT_PREVIEW_HOST',
   'AFFECT_WORKERS_SUBDOMAIN',
   'AFFECT_PREVIEW_ACCESS',
@@ -479,6 +485,9 @@ const deploy = async ({
   stdout.write(`Site: ${target.origin} | Source: https://github.com/${target.repository}\n`)
 }
 
+const normalizedRecipients = (value: string) =>
+  pipe(alchemyPreviewEmails(value), Array.map(String.toLowerCase), HashSet.fromIterable)
+
 const readLocalDeployment = ({ args, isCI }: { args: string[]; isCI: boolean }) => {
   const { project, stage } = alchemyInvocation(args)
   const connection = env['AFFECT_CONNECTION'] ?? 'default'
@@ -498,7 +507,6 @@ const readLocalDeployment = ({ args, isCI }: { args: string[]; isCI: boolean }) 
       )
 
   const settings = selectSettings(configKeys, { ...connectionSettings, ...env })
-  const target = alchemyTarget({ project, stage, env: settings })
 
   const stageSettings = isCI
     ? {}
@@ -506,11 +514,30 @@ const readLocalDeployment = ({ args, isCI }: { args: string[]; isCI: boolean }) 
         path.join(
           configRoot,
           'projects',
-          target.project,
-          target.production ? 'production.env' : 'preview.env',
+          project,
+          stage === 'prod' ? 'production.env' : 'preview.env',
         ),
         'project stage',
       )
+
+  if (stage !== 'prod' && settings['AFFECT_PREVIEW_ACCESS'] !== 'public') {
+    const connectionEmails = settings['AFFECT_PREVIEW_EMAILS']
+    const projectEmails = stageSettings['AFFECT_PREVIEW_EMAILS']
+
+    if (
+      connectionEmails !== undefined &&
+      projectEmails !== undefined &&
+      !Equal.equals(normalizedRecipients(connectionEmails), normalizedRecipients(projectEmails))
+    ) {
+      throw new Error(
+        'AFFECT_PREVIEW_EMAILS differs between the project stage file and the connection or process environment.',
+      )
+    }
+
+    settings['AFFECT_PREVIEW_EMAILS'] = projectEmails ?? connectionEmails
+  }
+
+  const target = alchemyTarget({ project, stage, env: settings })
 
   const appSettings = selectSettings(alchemyEnvKeys(target), {
     ...env,

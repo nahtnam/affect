@@ -68,7 +68,10 @@ const scratchDirectory = () => {
   return directory
 }
 
-const machineFixture = (connection = 'default') => {
+const machineFixture = ({
+  connection = 'default',
+  previewSettings = ['AFFECT_PREVIEW_ACCESS=email', 'AFFECT_PREVIEW_EMAILS=reviewer@example.test'],
+}: { connection?: string; previewSettings?: string[] } = {}) => {
   const home = scratchDirectory()
   const config = path.join(home, '.config', 'affect')
   mkdirSync(path.join(config, 'connections'), { recursive: true })
@@ -80,8 +83,7 @@ const machineFixture = (connection = 'default') => {
     'AFFECT_CONVEX_TEAM_ID=123',
     'CONVEX_ACCESS_TOKEN=fixture-team-token',
     'AFFECT_WORKERS_SUBDOMAIN=test-account',
-    'AFFECT_PREVIEW_ACCESS=email',
-    'AFFECT_PREVIEW_EMAILS=reviewer@example.test',
+    ...previewSettings,
     'AFFECT_CLOUDFLARE_ZONE=example.test',
     `AFFECT_CLOUDFLARE_ZONE_ID=${zoneId}`,
   ]
@@ -224,6 +226,7 @@ if (invocation === 'git') {
     convexToken: process.env.CONVEX_ACCESS_TOKEN,
     stage: process.env.ALCHEMY_STAGE,
     senderName: process.env.AFFECT_EMAIL_FROM_NAME,
+    previewEmails: process.env.AFFECT_PREVIEW_EMAILS,
     previewSender: process.env.AFFECT_PREVIEW_EMAIL_FROM,
     previewToken: process.env.AFFECT_PREVIEW_EMAIL_TOKEN,
   }))
@@ -341,9 +344,68 @@ describe('Alchemy launcher', () => {
     expect(current.calls()).not.toContain('push ')
     expect(current.observedEnv()).toMatchObject({
       stage: 'pr-12',
+      previewEmails: 'reviewer@example.test',
       previewSender: 'robot@example.test',
       previewToken: 'fixture-mail-token',
     })
+  })
+
+  it.each(['connection', 'process'])(
+    'rejects a project preview allowlist conflicting with the %s before running commands',
+    (source) => {
+      const current = fixture()
+
+      const projectReviewer =
+        source === 'process' ? 'reviewer@example.test' : 'project-reviewer@example.test'
+
+      current.setStage('preview', [
+        `AFFECT_PREVIEW_EMAILS=${projectReviewer}`,
+        'AFFECT_PREVIEW_EMAIL_FROM=robot@example.test',
+        'AFFECT_PREVIEW_EMAIL_TOKEN=fixture-mail-token',
+      ])
+
+      const result = current.run(
+        ['--plan', 'pr-12'],
+        source === 'process' ? { AFFECT_PREVIEW_EMAILS: 'process-reviewer@example.test' } : {},
+      )
+
+      expect(result.status).toBe(1)
+      expect(result.stderr).toContain('AFFECT_PREVIEW_EMAILS')
+      expect(result.stdout + result.stderr).not.toContain('@example.test')
+      expect(current.calls()).toBe('')
+    },
+  )
+
+  it('preserves explicit public access when the stage file contains private preview settings', () => {
+    const current = fixture()
+    current.setStage('preview', [
+      'AFFECT_PREVIEW_EMAILS=invalid-address',
+      'AFFECT_PREVIEW_EMAIL_FROM=robot@example.test',
+      'AFFECT_PREVIEW_EMAIL_TOKEN=fixture-mail-token',
+    ])
+
+    const result = current.run(['--plan', 'pr-12'], { AFFECT_PREVIEW_ACCESS: 'public' })
+
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('with public preview access')
+    expect(current.observedEnv()).not.toHaveProperty('previewSender')
+    expect(current.observedEnv()).not.toHaveProperty('previewToken')
+  })
+
+  it('accepts the same preview recipients in either order during stage-file migration', () => {
+    const current = fixture()
+    current.setStage('preview', [
+      'AFFECT_PREVIEW_EMAILS=reviewer@example.test, other@example.test',
+      'AFFECT_PREVIEW_EMAIL_FROM=robot@example.test',
+      'AFFECT_PREVIEW_EMAIL_TOKEN=fixture-mail-token',
+    ])
+
+    const result = current.run(['--plan', 'pr-12'], {
+      AFFECT_PREVIEW_EMAILS: 'OTHER@example.test, reviewer@example.test',
+    })
+
+    expect(result.status).toBe(0)
+    expect(current.observedEnv()['previewEmails']).toBe('reviewer@example.test, other@example.test')
   })
 
   it('fails without starting Alchemy if the configured plan connection is unavailable', () => {
@@ -405,6 +467,7 @@ describe('Alchemy launcher', () => {
     expect(current.calls()).not.toContain('gh auth token')
     expect(current.observedEnv()).toMatchObject({
       convexToken: 'fixture-ci-team-token',
+      previewEmails: 'reviewer@example.test',
       previewSender: 'ci@example.test',
       previewToken: 'fixture-ci-mail-token',
       stage: 'pr-12',
@@ -473,7 +536,7 @@ describe('Alchemy launcher', () => {
     'bootstraps two configured apps from one named machine connection',
     { timeout: 30_000 },
     () => {
-      const machine = machineFixture('shared-team')
+      const machine = machineFixture({ connection: 'shared-team', previewSettings: [] })
 
       const providerEnv = {
         githubOwner: 'test-org',
@@ -482,10 +545,18 @@ describe('Alchemy launcher', () => {
         convexToken: 'fixture-team-token',
       }
 
-      for (const { app, productionSender, previewSender, previewAddress, previewToken } of [
+      for (const {
+        app,
+        productionSender,
+        previewEmails,
+        previewSender,
+        previewAddress,
+        previewToken,
+      } of [
         {
           app: { name: 'North Star!', slug: 'north-star' },
           productionSender: 'North Production',
+          previewEmails: 'north-reviewer@example.test',
           previewSender: 'North Preview',
           previewAddress: 'north@example.test',
           previewToken: 'fixture-north-token',
@@ -493,6 +564,7 @@ describe('Alchemy launcher', () => {
         {
           app: { name: 'South & West', slug: 'south-west' },
           productionSender: 'South Production',
+          previewEmails: 'south-reviewer@example.test',
           previewSender: 'South Preview',
           previewAddress: 'south@example.test',
           previewToken: 'fixture-south-token',
@@ -505,12 +577,17 @@ describe('Alchemy launcher', () => {
         current.setStage('production', [
           `AFFECT_EMAIL_FROM_NAME=${productionSender}`,
           'AFFECT_GITHUB_OWNER=wrong-org',
+          'AFFECT_PREVIEW_EMAILS=production-reviewer@example.test',
           'AFFECT_PREVIEW_EMAIL_TOKEN=wrong-stage-token',
         ])
         current.setStage('preview', [
           `AFFECT_EMAIL_FROM_NAME=${previewSender}`,
+          `AFFECT_PREVIEW_EMAILS=${previewEmails}`,
           `AFFECT_PREVIEW_EMAIL_FROM=${previewAddress}`,
           `AFFECT_PREVIEW_EMAIL_TOKEN=${previewToken}`,
+          `CLOUDFLARE_ACCOUNT_ID=${zoneId}`,
+          'AFFECT_PREVIEW_HOST=custom',
+          'AFFECT_PREVIEW_ACCESS=public',
         ])
 
         const production = current.run(['prod'])
@@ -542,6 +619,7 @@ describe('Alchemy launcher', () => {
             ...providerEnv,
             stage: 'pr-12',
             senderName: previewSender,
+            previewEmails,
             previewSender: previewAddress,
             previewToken,
           },
