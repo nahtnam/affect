@@ -19,12 +19,13 @@ import type { OrgBindings } from './org-env'
 import { configureOrgRepository, discoverOrgTargets, verifyOrgTarget } from './org-source'
 import type { OrgSource, OrgTarget } from './org-source'
 
-class DeployRequestError extends Error {
-  readonly status: number
+// Only controller-authored diagnostics are safe to include in workflow output.
+class DeployDiagnosticError extends Error {
+  readonly status: number | undefined
 
-  constructor(status: number) {
-    super(`Deployment API request failed (HTTP ${status}).`)
-    this.name = 'DeployRequestError'
+  constructor(message: string, status?: number) {
+    super(message)
+    this.name = 'DeployDiagnosticError'
     this.status = status
   }
 }
@@ -37,7 +38,10 @@ const readJson = async (url: URL, options: RequestInit): Promise<unknown> => {
   })
 
   if (!response.ok) {
-    throw new DeployRequestError(response.status)
+    throw new DeployDiagnosticError(
+      `Deployment API request failed (HTTP ${response.status}).`,
+      response.status,
+    )
   }
 
   return response.status === 204 ? undefined : await response.json()
@@ -47,7 +51,7 @@ const only = <A>(schema: Schema.Decoder<A>, value: unknown, error: string) => {
   const result = Schema.decodeUnknownOption(schema)(value)
 
   if (Option.isNone(result)) {
-    throw new Error(error)
+    throw new DeployDiagnosticError(error)
   }
 
   return result.value
@@ -142,7 +146,7 @@ const providerSettings = async (
   { cloudflare, convex }: Dependencies,
 ) => {
   if (!Schema.is(id)(accountId)) {
-    throw new Error('Set CLOUDFLARE_ACCOUNT_ID to the deployment account.')
+    throw new DeployDiagnosticError('Set CLOUDFLARE_ACCOUNT_ID to the deployment account.')
   }
 
   const [token, ingress] = await Promise.all([
@@ -193,13 +197,17 @@ const findZone = async (
       zone?.name !== suffix ||
       zone.account.id !== accountId
     ) {
-      throw new Error('Cloudflare returned an ambiguous deployment zone.')
+      throw new DeployDiagnosticError(
+        'Cloudflare returned an ambiguous zone for appDomain. Verify the active zone and CLOUDFLARE_ACCOUNT_ID in the controller.',
+      )
     }
 
     return zone
   }
 
-  throw new Error('The hostname needs an active zone in the configured Cloudflare account.')
+  throw new DeployDiagnosticError(
+    'Set appDomain to a hostname in an active zone visible to the controller’s Cloudflare token, or correct CLOUDFLARE_ACCOUNT_ID.',
+  )
 }
 
 const verifyDomain = async (
@@ -228,7 +236,9 @@ const verifyDomain = async (
       binding.service !== worker ||
       binding.zone_id !== zoneId
     ) {
-      throw new Error('The hostname is already assigned to a different Worker.')
+      throw new DeployDiagnosticError(
+        'This hostname routes to another Worker. Choose an unused appDomain or arrange a hostname migration.',
+      )
     }
 
     return
@@ -246,7 +256,9 @@ const verifyDomain = async (
       ['A', 'AAAA', 'CNAME'].includes(record.type),
     )(dns.result)
   ) {
-    throw new Error('Existing DNS records need an explicit hostname migration.')
+    throw new DeployDiagnosticError(
+      'Check this hostname for existing A, AAAA, or CNAME records. Choose an unused appDomain or arrange a hostname migration.',
+    )
   }
 }
 
@@ -467,13 +479,13 @@ export const reconcileOrgDeployments = async (
     } catch (error) {
       failures += 1
       dependencies.notice(
-        `Failed ${label}. ${error instanceof DeployRequestError || isOrgEnvError(error) ? error.message : 'Check source, hostname and provider configuration.'}`,
+        `Failed ${label}. ${error instanceof DeployDiagnosticError || isOrgEnvError(error) ? error.message : 'Check source, hostname and provider configuration.'}`,
       )
     }
   }
 
   if (failures !== 0) {
-    throw new Error(`${failures} deployment(s) need attention.`)
+    throw new DeployDiagnosticError(`${failures} deployment(s) need attention.`)
   }
 }
 
@@ -481,7 +493,7 @@ const secret = (key: string) => {
   const value = env[key]
 
   if (value === undefined || String.trim(value) === '') {
-    throw new Error(`Set ${key} in the trusted deployment repository.`)
+    throw new DeployDiagnosticError(`Set ${key} in the trusted deployment repository.`)
   }
 
   return value
@@ -689,7 +701,7 @@ if (import.meta.main) {
     )
   } catch (error) {
     stderr.write(
-      `${isOrgEnvError(error) ? error.message : 'The organization deployment controller failed. Check its provider settings and deployment logs.'}\n`,
+      `${error instanceof DeployDiagnosticError || isOrgEnvError(error) ? error.message : 'The organization deployment controller failed. Check its provider settings and deployment logs.'}\n`,
     )
     process.exitCode = 1
   }

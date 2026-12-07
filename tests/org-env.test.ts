@@ -51,10 +51,10 @@ describe('organization application environment', () => {
   it('fails for missing values without borrowing from another repository or stage', () => {
     expect(() =>
       selectOrgBindings({ repositoryId: 23, stage: 'pr-72', declarations, secretStore }),
-    ).toThrow("Set APP_SHARED for this repository's preview environment.")
+    ).toThrow('Set AFFECT_APP_SECRETS["23"].preview.APP_SHARED in the controller repository.')
     expect(() =>
       selectOrgBindings({ repositoryId: 24, stage: 'prod', declarations, secretStore }),
-    ).toThrow("Set APP_SHARED for this repository's production environment.")
+    ).toThrow('Set AFFECT_APP_SECRETS["24"].production.APP_SHARED in the controller repository.')
     expect(() =>
       selectOrgBindings({ repositoryId: 22, stage: 'dev', declarations, secretStore }),
     ).toThrow('Application environment bindings require a valid deployment stage.')
@@ -117,7 +117,7 @@ describe('organization application environment', () => {
       const invalid = readOrgSecretStore(`{"22":{"production":{"APP_SHARED":${value}}}}`)
       expect(() =>
         selectOrgBindings({ repositoryId: 22, stage: 'prod', declarations, secretStore: invalid }),
-      ).toThrow("Set APP_SHARED for this repository's production environment.")
+      ).toThrow('Set AFFECT_APP_SECRETS["22"].production.APP_SHARED in the controller repository.')
     },
   )
 

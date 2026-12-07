@@ -174,6 +174,8 @@ const fixture = (domain = 'sample.example.com', declarations?: string) => {
     Promise.resolve(),
   )
 
+  const notice = vi.fn<(message: string) => void>()
+
   const source = { owner: 'owner', controller: 'owner/controller', github }
 
   const settings = {
@@ -189,13 +191,14 @@ const fixture = (domain = 'sample.example.com', declarations?: string) => {
     cloudflare,
     deploy,
     convex: () => Promise.resolve({ type: 'teamToken', teamId: 883 }),
-    notice: () => null,
+    notice,
   }
 
   return {
     github,
     deploy,
     cloudflare,
+    notice,
     settings,
     reconcile: (canStart?: () => boolean) =>
       reconcileOrgDeployments(source, settings, dependencies, canStart),
@@ -291,7 +294,7 @@ describe(reconcileOrgDeployments, () => {
   })
 
   it('refuses to apply a stage with a missing declared value', async () => {
-    const { reconcile, deploy, cloudflare } = fixture(
+    const { reconcile, deploy, cloudflare, notice } = fixture(
       'sample.example.com',
       '{"APP_PAYMENT":{"stages":["production","preview"],"consumers":["convex"]}}',
     )
@@ -299,6 +302,14 @@ describe(reconcileOrgDeployments, () => {
     await expect(reconcile()).rejects.toThrow('2 deployment(s) need attention')
     expect(deploy).not.toHaveBeenCalled()
     expect(cloudflare).not.toHaveBeenCalled()
+    expect(notice.mock.calls).toStrictEqual([
+      [
+        `Failed owner/sample-app prod ${main}. Set AFFECT_APP_SECRETS["22"].production.APP_PAYMENT in the controller repository.`,
+      ],
+      [
+        `Failed owner/sample-app pr-7 ${preview}. Set AFFECT_APP_SECRETS["22"].preview.APP_PAYMENT in the controller repository.`,
+      ],
+    ])
   })
 
   it('routes the controller PIN allowlist only to the preview Access policy', async () => {
@@ -327,14 +338,22 @@ describe(reconcileOrgDeployments, () => {
   })
 
   it('refuses a domain outside the controller account on both main and previews', async () => {
-    const { reconcile, deploy } = fixture('sample.not-example.com')
+    const { reconcile, deploy, notice } = fixture('sample.not-example.com')
 
     await expect(reconcile()).rejects.toThrow('2 deployment(s) need attention')
     expect(deploy).not.toHaveBeenCalled()
+    expect(notice.mock.calls).toStrictEqual([
+      [
+        `Failed owner/sample-app prod ${main}. Set appDomain to a hostname in an active zone visible to the controller’s Cloudflare token, or correct CLOUDFLARE_ACCOUNT_ID.`,
+      ],
+      [
+        `Failed owner/sample-app pr-7 ${preview}. Set appDomain to a hostname in an active zone visible to the controller’s Cloudflare token, or correct CLOUDFLARE_ACCOUNT_ID.`,
+      ],
+    ])
   })
 
   it('preserves existing DNS and can still deploy the isolated PR', async () => {
-    const { reconcile, deploy, cloudflare } = fixture()
+    const { reconcile, deploy, cloudflare, notice } = fixture()
     const normal = cloudflare.getMockImplementation()
 
     cloudflare.mockImplementation((endpoint) =>
@@ -350,5 +369,23 @@ describe(reconcileOrgDeployments, () => {
     await expect(reconcile()).rejects.toThrow('1 deployment(s) need attention')
     expect(deploy).toHaveBeenCalledOnce()
     expect(deploy.mock.calls[0]?.[0].stage).toBe('pr-7')
+    expect(notice).toHaveBeenCalledWith(
+      `Failed owner/sample-app prod ${main}. Check this hostname for existing A, AAAA, or CNAME records. Choose an unused appDomain or arrange a hostname migration.`,
+    )
+  })
+
+  it('keeps unexpected provider messages out of deployment output', async () => {
+    const { reconcile, deploy, cloudflare, notice } = fixture()
+
+    cloudflare.mockRejectedValue(new Error('unexpected-provider-value'))
+
+    await expect(reconcile()).rejects.toThrow('2 deployment(s) need attention')
+    expect(deploy).not.toHaveBeenCalled()
+    expect(notice.mock.calls).toStrictEqual([
+      [`Failed owner/sample-app prod ${main}. Check source, hostname and provider configuration.`],
+      [
+        `Failed owner/sample-app pr-7 ${preview}. Check source, hostname and provider configuration.`,
+      ],
+    ])
   })
 })

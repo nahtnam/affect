@@ -131,7 +131,7 @@ export const selectOrgBindings = ({
 
     if (!isValue(value)) {
       throw OrgEnvError.make({
-        message: `Set ${name} for this repository's ${environment} environment.`,
+        message: `Set AFFECT_APP_SECRETS["${repositoryId}"].${environment}.${name} in the controller repository.`,
       })
     }
 
