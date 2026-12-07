@@ -90,6 +90,8 @@ for name in "${required[@]}"; do
     continue
   fi
   [[ -t 0 && -t 1 ]] || fail "Run from a terminal to set $name."
+  [[ "$(gh config get prompt)" == enabled ]] ||
+    fail 'Run gh config set prompt enabled before pasting deployment credentials.'
   printf 'Set %s for %s.\n' "$name" "$anchor"
   env -u GH_PROMPT_DISABLED gh secret set "$name" --app actions --repo "github.com/$anchor" ||
     fail "Check permission to set $name and rerun this command."

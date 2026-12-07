@@ -24,6 +24,7 @@ type Fixture = {
   storedController?: string
   secrets?: string[]
   terminal?: boolean
+  promptMode?: string
 }
 
 const github = globalThis.String.raw`#!/bin/bash
@@ -34,6 +35,11 @@ unexpected() {
   printf 'Unexpected gh invocation: %s\n' "$*" >&2
   exit 2
 }
+
+if [[ "$*" == 'config get prompt' ]]; then
+  printf '%s\n' "$FIXTURE_PROMPT_MODE"
+  exit 0
+fi
 
 if [[ "$1" == api ]]; then
   [[ "$2 $3" == '--hostname github.com' ]] || unexpected "$@"
@@ -136,6 +142,7 @@ const fixture = (options: Fixture = {}) => {
           FIXTURE_WORKFLOW: options.workflow ?? 'active',
           FIXTURE_SECRETS: Array.join(options.secrets ?? requiredSecrets, '\n'),
           FIXTURE_REJECT_WRITE: rejectWrite,
+          FIXTURE_PROMPT_MODE: options.promptMode ?? 'enabled',
         },
         input,
         encoding: 'utf-8',
@@ -278,6 +285,20 @@ describe('deployment controller configuration', () => {
     )(requiredSecrets)
 
     expect(run()).toMatchObject({ status: 0, writes: [...expectedWrites, controllerWrite] })
+  })
+
+  it('refuses to read secrets when GitHub CLI prompts are disabled in its config', () => {
+    const { run } = fixture({
+      terminal: true,
+      storedAccount: account,
+      secrets: [],
+      promptMode: 'disabled',
+    })
+
+    const result = run()
+
+    expect(result.writes).toStrictEqual([])
+    expect(result.stdout).toContain('gh config set prompt enabled')
   })
 
   it('requires the PIN email secret only when PIN access is requested', () => {
