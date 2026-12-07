@@ -2,19 +2,14 @@ import { createHmac } from 'node:crypto'
 import { Array, Option, Order, Record, Schema, String } from 'effect'
 
 export const maxOrgDeclarationBytes = 4096
-const maxSecretJsonBytes = 48 * 1024
-const maxBindingJsonBytes = 2 * maxSecretJsonBytes + 64
+const maxSecretContextBytes = 120 * 1024
+const maxBindingJsonBytes = 96 * 1024
 
 const Name = Schema.String.check(Schema.isMaxLength(256), Schema.isPattern(/^APP_[A-Z0-9_]+$/u))
 const Consumer = Schema.Literals(['convex', 'worker'])
 const Stage = Schema.Literals(['production', 'preview'])
 
 const valueByteLimits = { convex: 8 * 1024, worker: 5000 } as const
-
-const RepositoryId = Schema.String.check(
-  Schema.isPattern(/^[1-9][0-9]{0,15}$/u),
-  Schema.makeFilter((id) => Number.isSafeInteger(Number(id))),
-)
 
 const Declarations = Schema.Record(
   Name,
@@ -24,16 +19,9 @@ const Declarations = Schema.Record(
   }),
 )
 
-// The controller validates a value only when a checked-main declaration selects it.
-const StoredValues = Schema.Record(Schema.String, Schema.Unknown)
+const SecretContext = Schema.Record(Schema.String, Schema.Unknown)
 
-const SecretStore = Schema.Record(
-  RepositoryId,
-  Schema.Struct({
-    production: Schema.optionalKey(StoredValues),
-    preview: Schema.optionalKey(StoredValues),
-  }),
-)
+const appSecretName = /^APP_[1-9][0-9]{0,15}_(?:PRODUCTION|PREVIEW)_[A-Z0-9_]+$/u
 
 const Value = Schema.String.check(
   Schema.makeFilter((value) => String.trim(value) !== '' && !String.includes('\0')(value)),
@@ -44,7 +32,7 @@ const Bindings = Schema.Struct({ convex: BindingValues, worker: BindingValues })
 
 type OrgDeclarations = typeof Declarations.Type
 
-type OrgSecretStore = typeof SecretStore.Type
+type OrgSecretStore = Readonly<Record<string, unknown>>
 
 export type OrgBindings = { convex: Record<string, string>; worker: Record<string, string> }
 
@@ -73,7 +61,7 @@ const readJson = <S extends Schema.Codec<unknown, string>>(
 }
 
 const DeclarationsJson = Schema.fromJsonString(Declarations)
-const SecretStoreJson = Schema.fromJsonString(SecretStore)
+const SecretContextJson = Schema.fromJsonString(SecretContext)
 const BindingsJson = Schema.fromJsonString(Bindings)
 
 export const readOrgDeclarations = (raw: string | undefined): OrgDeclarations =>
@@ -81,10 +69,20 @@ export const readOrgDeclarations = (raw: string | undefined): OrgDeclarations =>
     ? {}
     : readJson(DeclarationsJson, raw, maxOrgDeclarationBytes, '.affect/env.json')
 
-export const readOrgSecretStore = (raw: string | undefined): OrgSecretStore =>
-  raw === undefined || raw === ''
-    ? {}
-    : readJson(SecretStoreJson, raw, maxSecretJsonBytes, 'AFFECT_APP_SECRETS')
+export const readOrgSecretStore = (raw: string | undefined): OrgSecretStore => {
+  if (raw === undefined || raw === '') {
+    return {}
+  }
+
+  const secrets = readJson(
+    SecretContextJson,
+    raw,
+    maxSecretContextBytes,
+    'Controller secret context',
+  )
+
+  return Record.filter<string, unknown>((_value, name) => appSecretName.test(name))(secrets)
+}
 
 export const readOrgBindings = (raw: string | undefined): OrgBindings =>
   raw === undefined
@@ -119,7 +117,7 @@ export const selectOrgBindings = ({
   secretStore: OrgSecretStore
 }): OrgBindings => {
   const environment = deploymentStage(stage)
-  const values = secretStore[`${repositoryId}`]?.[environment]
+  const scope = `APP_${repositoryId}_${String.toUpperCase(environment)}_`
   const bindings: OrgBindings = { convex: {}, worker: {} }
 
   for (const [name, declaration] of Record.toEntries(declarations)) {
@@ -127,11 +125,12 @@ export const selectOrgBindings = ({
       continue
     }
 
-    const value = values?.[name]
+    const secretName = `${scope}${String.slice(4)(name)}`
+    const value = secretStore[secretName]
 
     if (!isValue(value)) {
       throw OrgEnvError.make({
-        message: `Set AFFECT_APP_SECRETS["${repositoryId}"].${environment}.${name} in the controller repository.`,
+        message: `Set the ${secretName} Actions secret in the controller repository.`,
       })
     }
 
@@ -142,6 +141,12 @@ export const selectOrgBindings = ({
 
       bindings[consumer][name] = value
     }
+  }
+
+  const payload = Schema.encodeOption(BindingsJson)(bindings)
+
+  if (Option.isNone(payload) || Buffer.byteLength(payload.value) > maxBindingJsonBytes) {
+    throw OrgEnvError.make({ message: 'Selected application bindings exceed their size limit.' })
   }
 
   return bindings

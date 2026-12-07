@@ -42,7 +42,11 @@ Optional public app settings such as `AFFECT_EMAIL_FROM_NAME` and the paired Pos
 }
 ```
 
-The **Deploy apps** log gives the exact location of any missing value in the controller’s `AFFECT_APP_SECRETS` repository secret, including the app’s numeric repository ID and stage. For example, `AFFECT_APP_SECRETS["123"].production.APP_SERVICE_KEY` means `{"123":{"production":{"APP_SERVICE_KEY":"value"}}}`. To look up the ID before the first run, use `gh api repos/OWNER/app-slug --jq .id`. Keep preview values scoped to tests. They are shared by that app’s PR stages. The controller requires the declared value for its stage before applying and writes it only to the named server runtimes. For Convex, declare a matching native environment variable. Use an optional validator if the key is absent from some stages. Rotate the value in the controller secret. The next run reconciles the affected stages even when the commit SHA is unchanged. Workflow YAML stays the same. `AFFECT_` identifies boilerplate settings and `APP_` identifies app-owned runtime bindings.
+The **Deploy apps** log gives the exact name of any missing controller repository secret. For repository ID `123`, set the production value for `APP_SERVICE_KEY` with `gh secret set APP_123_PRODUCTION_SERVICE_KEY --repo OWNER/CONTROLLER`. Save or rotate it in the same place under **Settings → Secrets and variables → Actions**. To find the ID before the first run, use `gh api repos/OWNER/app-slug --jq .id`. Use `PREVIEW` in place of `PRODUCTION` for values shared by that app’s PR stages.
+
+The trusted controller reads the Actions secrets context, drops unrelated secrets, and sends only the declared app and stage values to the selected server runtimes. Keep the controller dedicated to deployment and its serialized secrets context within 120 KiB. Linux applies an environment-string limit before the process starts. [GitHub Actions secrets](https://docs.github.com/en/actions/reference/security/secrets) · [Linux process limits](https://man7.org/linux/man-pages/man2/execve.2.html)
+
+For Convex, declare a matching native environment variable. Use an optional validator if the key is absent from some stages. Rotating one secret reconciles the affected stage even when the commit SHA stays the same. `AFFECT_` identifies boilerplate settings and `APP_` identifies app-owned runtime bindings.
 
 ### Encrypted hosted profiles
 
