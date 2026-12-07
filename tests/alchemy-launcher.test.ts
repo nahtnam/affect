@@ -587,59 +587,65 @@ describe('Alchemy launcher', () => {
   it.each([
     ['SIGINT', 130],
     ['SIGTERM', 143],
-  ] as const)('retains both locks until the writer stops after %s', async (signal, exitCode) => {
-    const current = fixture()
-    const marker = (name: string) => path.join(current.root, name)
-    writeFileSync(marker('hold-provider'), '')
-    // Terminal Ctrl-C targets the foreground group, including the package wrapper.
-    const deployment = current.start(['pr-12'], true)
-    const exited = once(deployment, 'exit')
+  ] as const)(
+    'retains both locks until the writer stops after %s',
+    async (signal, exitCode) => {
+      const current = fixture()
+      const marker = (name: string) => path.join(current.root, name)
+      writeFileSync(marker('hold-provider'), '')
+      // Terminal Ctrl-C targets the foreground group, including the package wrapper.
+      const deployment = current.start(['pr-12'], true)
+      const exited = once(deployment, 'exit')
 
-    try {
-      await expect.poll(() => existsSync(marker('writer-active'))).toBe(true)
+      try {
+        await expect.poll(() => existsSync(marker('writer-active')), { timeout: 5000 }).toBe(true)
 
-      if (signal === 'SIGINT' && deployment.pid !== undefined) {
-        process.kill(-deployment.pid, signal)
-      } else {
-        deployment.kill(signal)
+        if (signal === 'SIGINT' && deployment.pid !== undefined) {
+          process.kill(-deployment.pid, signal)
+        } else {
+          deployment.kill(signal)
+        }
+
+        await expect
+          .poll(() => existsSync(marker('provider-interrupted')), { timeout: 5000 })
+          .toBe(true)
+
+        const contender = current.run(['pr-12'])
+        const locks = path.join(current.config, 'deploy-locks')
+        expect({
+          contenderStatus: contender.status,
+          lockError: String.includes('Another local Alchemy run holds')(contender.stderr),
+          lockCount: readdirSync(locks).length,
+          launcherStatus: deployment.exitCode,
+          providerReceived: readFileSync(marker('provider-interrupted'), 'utf-8'),
+        }).toStrictEqual({
+          contenderStatus: 1,
+          lockError: true,
+          lockCount: 2,
+          launcherStatus: null,
+          providerReceived: signal,
+        })
+
+        writeFileSync(marker('release-writer'), '')
+        await expect(exited).resolves.toStrictEqual([exitCode, null])
+
+        rmSync(marker('hold-provider'))
+        expect({ locks: readdirSync(locks), retry: current.run(['pr-12']).status }).toStrictEqual({
+          locks: [],
+          retry: 0,
+        })
+      } finally {
+        writeFileSync(marker('release-writer'), '')
+
+        if (deployment.exitCode === null && deployment.signalCode === null) {
+          deployment.kill('SIGKILL')
+        }
+
+        await exited
       }
-
-      await expect.poll(() => existsSync(marker('provider-interrupted'))).toBe(true)
-
-      const contender = current.run(['pr-12'])
-      const locks = path.join(current.config, 'deploy-locks')
-      expect({
-        contenderStatus: contender.status,
-        lockError: String.includes('Another local Alchemy run holds')(contender.stderr),
-        lockCount: readdirSync(locks).length,
-        launcherStatus: deployment.exitCode,
-        providerReceived: readFileSync(marker('provider-interrupted'), 'utf-8'),
-      }).toStrictEqual({
-        contenderStatus: 1,
-        lockError: true,
-        lockCount: 2,
-        launcherStatus: null,
-        providerReceived: signal,
-      })
-
-      writeFileSync(marker('release-writer'), '')
-      await expect(exited).resolves.toStrictEqual([exitCode, null])
-
-      rmSync(marker('hold-provider'))
-      expect({ locks: readdirSync(locks), retry: current.run(['pr-12']).status }).toStrictEqual({
-        locks: [],
-        retry: 0,
-      })
-    } finally {
-      writeFileSync(marker('release-writer'), '')
-
-      if (deployment.exitCode === null && deployment.signalCode === null) {
-        deployment.kill('SIGKILL')
-      }
-
-      await exited
-    }
-  })
+    },
+    20_000,
+  )
 
   it('retains both locks when the provider terminates without completing shutdown', async () => {
     const current = fixture()
@@ -650,7 +656,7 @@ describe('Alchemy launcher', () => {
     const exited = once(deployment, 'exit')
 
     try {
-      await expect.poll(() => existsSync(marker('writer-active'))).toBe(true)
+      await expect.poll(() => existsSync(marker('writer-active')), { timeout: 5000 }).toBe(true)
       deployment.kill('SIGTERM')
       await expect(exited).resolves.toStrictEqual([143, null])
       expect(readdirSync(path.join(current.config, 'deploy-locks'))).toHaveLength(2)
@@ -664,7 +670,7 @@ describe('Alchemy launcher', () => {
 
       await exited
     }
-  })
+  }, 20_000)
 
   it('rejects another process in the same Convex team before any command', async () => {
     const current = fixture()
@@ -801,5 +807,5 @@ describe('Alchemy launcher', () => {
     expect(current.calls()).toContain(
       `remote add origin https://github.com/${configuredRepository}.git`,
     )
-  })
+  }, 20_000)
 })

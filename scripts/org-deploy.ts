@@ -262,8 +262,9 @@ export const reconcileOrgDeployments = async (
   source: OrgSource,
   settings: ProviderSettings,
   dependencies: Dependencies,
+  canStart = () => true,
 ) => {
-  const targets = await discoverOrgTargets(source)
+  const targets = await discoverOrgTargets(source, dependencies.notice)
 
   if (targets.length === 0) {
     return
@@ -275,16 +276,23 @@ export const reconcileOrgDeployments = async (
     'Could not identify the controller GitHub credential.',
   )
 
-  const shared = await providerSettings(settings, dependencies)
+  let shared: Awaited<ReturnType<typeof providerSettings>> | undefined
   let failures = 0
 
   for (const target of targets) {
+    if (!canStart()) {
+      dependencies.notice('Leaving remaining targets for the next deployment run.')
+      break
+    }
+
     const label = `${target.repository} ${target.stage} ${target.sha}`
 
     try {
       if ((await deploymentId(source, target, actor.id)) !== null) {
         continue
       }
+
+      shared ??= await providerSettings(settings, dependencies)
 
       const zone = await findZone(target.domain, settings.accountId, dependencies.cloudflare)
 
@@ -370,6 +378,33 @@ const run = (command: string, args: string[], options: Parameters<typeof spawnSy
   }
 }
 
+const prepareSandbox = () => {
+  let ready = false
+
+  return () => {
+    if (ready) {
+      return
+    }
+
+    const options = { env: { PATH: env['PATH'], HOME: env['HOME'] }, stdio: 'inherit' } as const
+
+    run(
+      'docker',
+      [
+        'build',
+        '-f',
+        'scripts/org-sandbox.Dockerfile',
+        '-t',
+        'affect-org-sandbox:local',
+        'scripts',
+      ],
+      options,
+    )
+    run('bash', ['scripts/org-sandbox-network.sh'], options)
+    ready = true
+  }
+}
+
 const projectSettings = (source: string, stage: string) => {
   const file = path.join(source, '.affect', stage === 'prod' ? 'production.env' : 'preview.env')
 
@@ -392,7 +427,12 @@ const projectSettings = (source: string, stage: string) => {
 }
 
 const deployStage =
-  (sourceApi: OrgSource, githubToken: string, settings: ProviderSettings): Dependencies['deploy'] =>
+  (
+    sourceApi: OrgSource,
+    githubToken: string,
+    settings: ProviderSettings,
+    prepare: () => void,
+  ): Dependencies['deploy'] =>
   async (target, stageEnv) => {
     const directory = mkdtempSync(path.join(tmpdir(), 'affect-org-'))
     const source = path.join(directory, 'app')
@@ -443,6 +483,7 @@ const deployStage =
         throw new Error('Application snapshots cannot contain symlinks.')
       }
 
+      prepare()
       await verifyOrgTarget(sourceApi, target)
 
       run(execPath, ['--config=/dev/null', '--no-env-file', 'scripts/alchemy-ci-apply.ts'], {
@@ -473,6 +514,11 @@ if (import.meta.main) {
   try {
     const owner = secret('GITHUB_REPOSITORY_OWNER')
     const controller = secret('GITHUB_REPOSITORY')
+
+    if (secret('AFFECT_DEPLOY_CONTROLLER') !== controller) {
+      throw new Error('The workflow must run in its designated controller repository.')
+    }
+
     const githubToken = secret('DEPLOY_GITHUB_TOKEN')
 
     const settings = {
@@ -504,14 +550,22 @@ if (import.meta.main) {
       throw new Error('Run the controller workflow from main.')
     }
 
-    await reconcileOrgDeployments(source, settings, {
-      cloudflare: api('https://api.cloudflare.com/client/v4/', settings.cloudflareToken),
-      convex: api('https://api.convex.dev/v1/', settings.convexToken),
-      deploy: deployStage(source, githubToken, settings),
-      notice: (message) => {
-        stdout.write(`${message}\n`)
+    // Keep room for a backend push and a Worker build before the runner timeout.
+    const startDeadline = performance.now() + 20 * 60_000
+
+    await reconcileOrgDeployments(
+      source,
+      settings,
+      {
+        cloudflare: api('https://api.cloudflare.com/client/v4/', settings.cloudflareToken),
+        convex: api('https://api.convex.dev/v1/', settings.convexToken),
+        deploy: deployStage(source, githubToken, settings, prepareSandbox()),
+        notice: (message) => {
+          stdout.write(`${message}\n`)
+        },
       },
-    })
+      () => performance.now() < startDeadline,
+    )
   } catch {
     stderr.write(
       'The organization deployment controller failed. Check its provider settings and deployment logs.\n',

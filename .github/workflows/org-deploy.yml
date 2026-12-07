@@ -1,9 +1,9 @@
 name: Deploy apps
 
-# Enable CLOUDFLARE_ACCOUNT_ID and the deployment secrets only in a private, trusted controller copy.
+# Configure AFFECT_DEPLOY_CONTROLLER as OWNER/REPO in the private controller.
 on:
   schedule:
-    - cron: '17 * * * *'
+    - cron: '7,37 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   reconcile:
-    if: github.event.repository.private && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && vars.CLOUDFLARE_ACCOUNT_ID != ''
+    if: github.event.repository.private && github.ref == 'refs/heads/main' && vars.AFFECT_DEPLOY_CONTROLLER == github.repository && vars.CLOUDFLARE_ACCOUNT_ID != ''
     runs-on: ubuntu-latest
     timeout-minutes: 55
     steps:
@@ -30,10 +30,9 @@ jobs:
           bun-version: '1.4.4'
           no-cache: true
       - run: bun install --frozen-lockfile --ignore-scripts --no-env-file
-      - run: docker build -f scripts/org-sandbox.Dockerfile -t affect-org-sandbox:local scripts
-      - run: bash scripts/org-sandbox-network.sh
       - name: Reconcile checked main and same-repository pull requests
         env:
+          AFFECT_DEPLOY_CONTROLLER: ${{ vars.AFFECT_DEPLOY_CONTROLLER }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           DEPLOY_GITHUB_TOKEN: ${{ secrets.DEPLOY_GITHUB_TOKEN }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

@@ -169,7 +169,8 @@ const fixture = (domain = 'sample.example.com') => {
     github,
     deploy,
     cloudflare,
-    reconcile: () => reconcileOrgDeployments(source, settings, dependencies),
+    reconcile: (canStart?: () => boolean) =>
+      reconcileOrgDeployments(source, settings, dependencies, canStart),
   }
 }
 
@@ -212,6 +213,26 @@ describe(reconcileOrgDeployments, () => {
 
     await reconcile()
     expect(deploy).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a scheduled repeat idle when both checked heads already deployed', async () => {
+    const { reconcile, cloudflare } = fixture()
+
+    await reconcile()
+    cloudflare.mockClear()
+
+    await reconcile()
+
+    expect(cloudflare).not.toHaveBeenCalled()
+  })
+
+  it('waits for the next run when the controller is too close to its time limit', async () => {
+    const { reconcile, deploy, cloudflare } = fixture()
+
+    await reconcile(() => false)
+
+    expect(deploy).not.toHaveBeenCalled()
+    expect(cloudflare).not.toHaveBeenCalled()
   })
 
   it('refuses a domain outside the controller account on both main and previews', async () => {

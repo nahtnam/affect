@@ -9,6 +9,8 @@ export type OrgGitHub = (
 
 export type OrgSource = { owner: string; controller: string; github: OrgGitHub }
 
+type Notice = (message: string) => void
+
 export type OrgTarget = {
   repository: string
   repositoryId: number
@@ -224,8 +226,18 @@ const eligibleRepository = (repository: Repository, owner: typeof Owner.Type, co
   !repository.disabled &&
   repository.default_branch === 'main'
 
-const parseConfig = (content: string, repository: Repository) => {
+const parseConfig = (content: string, repository: Repository, notice?: Notice) => {
   const values = new Map<string, string>()
+
+  const skip = (reason: string) => {
+    notice?.(`Skipped ${repository.full_name}. ${reason}`)
+
+    return null
+  }
+
+  if (!String.includes('appDomain')(content)) {
+    return null
+  }
 
   for (const line of String.split(content, /\r\n?|\n|\u2028|\u2029/u)) {
     const trimmed = String.trim(line)
@@ -238,7 +250,7 @@ const parseConfig = (content: string, repository: Repository) => {
     const value = singleQuoted ?? doubleQuoted
 
     if (key === undefined || value === undefined || /\p{Cc}/u.test(value) || values.has(key)) {
-      return null
+      return skip('Use literal appName and appDomain exports in app-config.ts.')
     }
 
     values.set(key, value)
@@ -248,20 +260,22 @@ const parseConfig = (content: string, repository: Repository) => {
   const domain = values.get('appDomain')
   const project = name === undefined ? undefined : alchemyProjectSlug(name)
 
-  if (
-    project === undefined ||
-    project !== String.toLowerCase(repository.name) ||
-    domain === undefined ||
-    domain.length > 253 ||
-    !domainPattern.test(domain)
-  ) {
+  if (domain === '') {
     return null
+  }
+
+  if (project === undefined || project !== String.toLowerCase(repository.name)) {
+    return skip('The appName-derived slug must match the repository name.')
+  }
+
+  if (domain === undefined || domain.length > 253 || !domainPattern.test(domain)) {
+    return skip('Set appDomain to a hostname without a scheme or path.')
   }
 
   return { project, domain }
 }
 
-const readApp = async (github: OrgGitHub, repository: Repository) => {
+const readApp = async (github: OrgGitHub, repository: Repository, notice?: Notice) => {
   const endpoint = `repos/${repository.full_name}`
   const branch = await readOptional(github, `${endpoint}/branches/main`)
 
@@ -319,7 +333,7 @@ const readApp = async (github: OrgGitHub, repository: Repository) => {
     return null
   }
 
-  const config = parseConfig(content, repository)
+  const config = parseConfig(content, repository, notice)
 
   return config === null ? null : { ...config, mainSha: commit.sha }
 }
@@ -356,7 +370,10 @@ const passedPush = async (github: OrgGitHub, repository: string, sha: string) =>
   )
 }
 
-export const discoverOrgTargets = async (source: OrgSource): Promise<OrgTarget[]> => {
+export const discoverOrgTargets = async (
+  source: OrgSource,
+  notice?: Notice,
+): Promise<OrgTarget[]> => {
   const { controller, github } = source
   const owner = await readOwner(source)
 
@@ -380,7 +397,7 @@ export const discoverOrgTargets = async (source: OrgSource): Promise<OrgTarget[]
     }
 
     seen.add(repository.id)
-    const app = await readApp(github, repository)
+    const app = await readApp(github, repository, notice)
 
     if (app === null) {
       continue
@@ -397,6 +414,8 @@ export const discoverOrgTargets = async (source: OrgSource): Promise<OrgTarget[]
 
     if (await passedPush(github, identity.repository, mainSha)) {
       targets.push({ ...identity, stage: 'prod', sha: mainSha })
+    } else {
+      notice?.(`Waiting for a successful main push check in ${identity.repository}.`)
     }
 
     const pulls = await readPages(
@@ -422,6 +441,10 @@ export const discoverOrgTargets = async (source: OrgSource): Promise<OrgTarget[]
 
       if (await passedPush(github, identity.repository, pull.head.sha)) {
         targets.push({ ...identity, stage, sha: pull.head.sha })
+      } else {
+        notice?.(
+          `Waiting for a successful push check in ${identity.repository} PR #${pull.number}.`,
+        )
       }
     }
   }

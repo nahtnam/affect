@@ -232,6 +232,19 @@ describe(discoverOrgTargets, () => {
     expect(github).not.toHaveBeenCalledWith(`${endpoint}/git/blobs/${blobSha}`)
   })
 
+  it('explains a configured hostname error without logging its value', async () => {
+    const { source } = fixture(
+      String.replace('sample.example.com', 'https://invalid-value')(config),
+    )
+
+    const notice = vi.fn<(message: string) => void>()
+
+    await expect(discoverOrgTargets(source, notice)).resolves.toStrictEqual([])
+    expect(notice.mock.calls).toStrictEqual([
+      ['Skipped Owner/sample-app. Set appDomain to a hostname without a scheme or path.'],
+    ])
+  })
+
   it('skips a missing branch or check workflow and surfaces unexpected API failures', async () => {
     const { source, responses } = fixture()
     const absent = Object.assign(new Error('Resource absent'), { status: 404 })
