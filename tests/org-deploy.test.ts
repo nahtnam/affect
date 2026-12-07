@@ -264,21 +264,13 @@ describe(reconcileOrgDeployments, () => {
       '{"APP_PAYMENT":{"stages":["production"],"consumers":["convex","worker"]}}',
     )
 
-    const unrelated = {
-      APP_22_PREVIEW_PAYMENT: 'fixture-preview',
-      APP_23_PRODUCTION_PAYMENT: 'fixture-other-app',
-      CLOUDFLARE_API_TOKEN: 'fixture-unrelated-provider-secret',
-    }
-
     settings.appSecrets = readOrgSecretStore(
-      encodeJson({ ...unrelated, APP_22_PRODUCTION_PAYMENT: 'fixture-first' }),
+      '{"22":{"production":{"APP_PAYMENT":"fixture-first"}}}',
     )
     await reconcile()
     deploy.mockClear()
 
-    settings.appSecrets = readOrgSecretStore(
-      encodeJson({ ...unrelated, APP_22_PRODUCTION_PAYMENT: 'fixture-next' }),
-    )
+    settings.appSecrets = readOrgSecretStore('{"22":{"production":{"APP_PAYMENT":"fixture-next"}}}')
     await reconcile()
 
     const [target, stageEnv, bindings] = deploy.mock.calls[0] ?? []
@@ -295,8 +287,7 @@ describe(reconcileOrgDeployments, () => {
         worker: { APP_PAYMENT: 'fixture-next' },
       },
     })
-    expect(stageEnv).not.toHaveProperty('AFFECT_CONTROLLER_SECRET_CONTEXT')
-    expect(encodeJson(receipts)).not.toMatch(/fixture-(?:first|next|preview|other-app|unrelated)/u)
+    expect(encodeJson(receipts)).not.toMatch(/fixture-(?:first|next)/u)
 
     await reconcile()
     expect(deploy).toHaveBeenCalledOnce()
@@ -313,10 +304,10 @@ describe(reconcileOrgDeployments, () => {
     expect(cloudflare).not.toHaveBeenCalled()
     expect(notice.mock.calls).toStrictEqual([
       [
-        `Failed owner/sample-app prod ${main}. Set the APP_22_PRODUCTION_PAYMENT Actions secret in the controller repository.`,
+        `Failed owner/sample-app prod ${main}. Set AFFECT_APP_SECRETS["22"].production.APP_PAYMENT in the controller repository.`,
       ],
       [
-        `Failed owner/sample-app pr-7 ${preview}. Set the APP_22_PREVIEW_PAYMENT Actions secret in the controller repository.`,
+        `Failed owner/sample-app pr-7 ${preview}. Set AFFECT_APP_SECRETS["22"].preview.APP_PAYMENT in the controller repository.`,
       ],
     ])
   })

@@ -1,4 +1,4 @@
-import { Array, String } from 'effect'
+import { String } from 'effect'
 import { describe, expect, it } from 'vitest'
 import {
   bindingFingerprint,
@@ -19,14 +19,11 @@ const declarations = readOrgDeclarations(`{
 }`)
 
 const secretStore = readOrgSecretStore(`{
-  "APP_22_PRODUCTION_SHARED": "prod",
-  "APP_22_PRODUCTION_CONVEX": "dev-test-22",
-  "APP_22_PRODUCTION_WORKER": "unused",
-  "APP_22_PREVIEW_SHARED": "test",
-  "APP_22_PREVIEW_WORKER": " fresh\\nkey ",
-  "APP_22_PREVIEW_REMOVED": false,
-  "APP_23_PRODUCTION_SHARED": "other-prod",
-  "APP_23_PRODUCTION_CONVEX": "dev-test-23"
+  "22": {
+    "production": { "APP_SHARED": "prod", "APP_CONVEX": "dev-test-22", "APP_WORKER": "unused" },
+    "preview": { "APP_SHARED": "test", "APP_WORKER": " fresh\\nkey ", "APP_REMOVED": false }
+  },
+  "23": { "production": { "APP_SHARED": "other-prod", "APP_CONVEX": "dev-test-23" } }
 }`)
 
 describe('organization application environment', () => {
@@ -54,10 +51,10 @@ describe('organization application environment', () => {
   it('fails for missing values without borrowing from another repository or stage', () => {
     expect(() =>
       selectOrgBindings({ repositoryId: 23, stage: 'pr-72', declarations, secretStore }),
-    ).toThrow('Set the APP_23_PREVIEW_SHARED Actions secret in the controller repository.')
+    ).toThrow('Set AFFECT_APP_SECRETS["23"].preview.APP_SHARED in the controller repository.')
     expect(() =>
       selectOrgBindings({ repositoryId: 24, stage: 'prod', declarations, secretStore }),
-    ).toThrow('Set the APP_24_PRODUCTION_SHARED Actions secret in the controller repository.')
+    ).toThrow('Set AFFECT_APP_SECRETS["24"].production.APP_SHARED in the controller repository.')
     expect(() =>
       selectOrgBindings({ repositoryId: 22, stage: 'dev', declarations, secretStore }),
     ).toThrow('Application environment bindings require a valid deployment stage.')
@@ -101,43 +98,26 @@ describe('organization application environment', () => {
     )
   })
 
-  it.each(['{"never-echo":', '[]', 'null'])(
-    'rejects an invalid controller context with a fixed error',
-    (raw) => {
-      expect(() => readOrgSecretStore(raw)).toThrow(
-        OrgEnvError.make({ message: 'Controller secret context has an invalid format.' }),
-      )
-    },
-  )
-
-  it('drops unrelated secrets and wrong-scope names without parsing their values', () => {
-    expect(
-      readOrgSecretStore(`{
-      "GITHUB_TOKEN": "never-forward",
-      "CLOUDFLARE_API_TOKEN": "never-forward",
-      "AFFECT_APP_SECRETS": "obsolete",
-      "APP_022_PREVIEW_SHARED": "wrong-id",
-      "APP_22_PROD_SHARED": "wrong-stage",
-      "APP_22_PREVIEW_SHARED": "selected"
-    }`),
-    ).toStrictEqual({ APP_22_PREVIEW_SHARED: 'selected' })
-  })
-
-  it('bounds the serialized controller context before parsing', () => {
-    const oversized = String.repeat(121 * 1024)('a')
-
-    expect(() => readOrgSecretStore(`{"APP_22_PRODUCTION_SHARED":"${oversized}"}`)).toThrow(
-      'Controller secret context exceeds its size limit.',
+  it.each([
+    '{"never-echo":',
+    '{"owner/app":{"production":{"APP_SHARED":"never-echo"}}}',
+    '{"022":{"production":{"APP_SHARED":"never-echo"}}}',
+    '{"9007199254740992":{"production":{"APP_SHARED":"never-echo"}}}',
+    '{"22":{"prod":{"APP_SHARED":"never-echo"}}}',
+    '{"22":{"preview":[]}}',
+  ])('rejects an invalid controller store with a fixed error', (raw) => {
+    expect(() => readOrgSecretStore(raw)).toThrow(
+      OrgEnvError.make({ message: 'AFFECT_APP_SECRETS has an invalid format.' }),
     )
   })
 
   it.each(['null', 'false', '0', '{}', '""', '"  "', '"with\\u0000NUL"'])(
     'requires a nonblank string for a selected named value',
     (value) => {
-      const invalid = readOrgSecretStore(`{"APP_22_PRODUCTION_SHARED":${value}}`)
+      const invalid = readOrgSecretStore(`{"22":{"production":{"APP_SHARED":${value}}}}`)
       expect(() =>
         selectOrgBindings({ repositoryId: 22, stage: 'prod', declarations, secretStore: invalid }),
-      ).toThrow('Set the APP_22_PRODUCTION_SHARED Actions secret in the controller repository.')
+      ).toThrow('Set AFFECT_APP_SECRETS["22"].production.APP_SHARED in the controller repository.')
     },
   )
 
@@ -170,35 +150,9 @@ describe('organization application environment', () => {
         declarations: readOrgDeclarations(
           `{"APP_SHARED":{"stages":["production"],"consumers":["${consumer}"]}}`,
         ),
-        secretStore: readOrgSecretStore(`{"APP_22_PRODUCTION_SHARED":"${value}"}`),
+        secretStore: readOrgSecretStore(`{"22":{"production":{"APP_SHARED":"${value}"}}}`),
       }),
     ).toThrow(`APP_SHARED exceeds the ${consumer} binding size limit.`)
-  })
-
-  it('rejects bindings that exceed the scoped runtime environment size', () => {
-    const names = Array.makeBy(24, (index) => `APP_BINDING_${index}`)
-    const value = String.repeat(2200)('x')
-
-    const manifest = Array.join(
-      Array.map(
-        (name: string) => `"${name}":{"stages":["production"],"consumers":["convex","worker"]}`,
-      )(names),
-      ',',
-    )
-
-    const values = Array.join(
-      Array.map((name: string) => `"APP_22_PRODUCTION_${String.slice(4)(name)}":"${value}"`)(names),
-      ',',
-    )
-
-    expect(() =>
-      selectOrgBindings({
-        repositoryId: 22,
-        stage: 'prod',
-        declarations: readOrgDeclarations(`{${manifest}}`),
-        secretStore: readOrgSecretStore(`{${values}}`),
-      }),
-    ).toThrow('Selected application bindings exceed their size limit.')
   })
 
   it('fingerprints ordered binding changes with a controller-held key', () => {

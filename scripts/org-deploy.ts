@@ -499,14 +499,6 @@ const secret = (key: string) => {
   return value
 }
 
-const takeAppSecretStore = () => {
-  const context = env['AFFECT_CONTROLLER_SECRET_CONTEXT']
-
-  delete env['AFFECT_CONTROLLER_SECRET_CONTEXT']
-
-  return readOrgSecretStore(context)
-}
-
 const run = (command: string, args: string[], options: Parameters<typeof spawnSync>[2]) => {
   const result = spawnSync(command, args, options)
 
@@ -663,7 +655,7 @@ if (import.meta.main) {
       accountId: secret('CLOUDFLARE_ACCOUNT_ID'),
       cloudflareToken: secret('CLOUDFLARE_API_TOKEN'),
       convexToken: secret('CONVEX_ACCESS_TOKEN'),
-      appSecrets: takeAppSecretStore(),
+      appSecrets: readOrgSecretStore(env['AFFECT_APP_SECRETS']),
       accessEmails: env['AFFECT_ACCESS_EMAILS'] ?? '',
       fingerprintKey: githubToken,
     }
