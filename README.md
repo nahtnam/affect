@@ -13,7 +13,28 @@ Page routes live under `apps/web/src/routes`. The pathless layouts group `/app` 
 
 ## Setup
 
-Hosted initialization has an explicit entry point:
+### Deploy new projects through GitHub
+
+Set up one **private deployment repository** in your GitHub namespace from this template. Keep write access to that repository limited to the people you trust with deployment credentials. This works for an organization or a personal namespace and uses an ordinary scheduled workflow, with no GitHub environment setup per app.
+
+- In the controller repository, set the Actions variable `CLOUDFLARE_ACCOUNT_ID`. In that account, enable workers.dev and choose an existing Cloudflare Access identity provider. Production domains must already belong to an active zone in the selected account.
+- Set the controller’s Actions secrets once. `DEPLOY_GITHUB_TOKEN` needs access to the namespace’s private app repositories, including future ones, with Contents, Pull requests, and Actions read and Administration and Deployments write. `CLOUDFLARE_API_TOKEN` needs Workers and state-store provisioning, zone and DNS access, Access application and policy management, and Email Sending and account token creation for production. `CONVEX_ACCESS_TOKEN` is a team token for the designated team. The controller discovers that team and each app’s zone and deployment URLs. For a personal namespace, authenticate to GitHub as the namespace owner.
+
+On each new Patchworks clone, set `appName` and `appDomain` in `app-config.ts`. Use the kebab-case name as the repository name and an unused hostname in the Cloudflare account. Commit the changes on `main`, then create the empty private remote and push:
+
+```sh
+gh repo create OWNER/app-slug --private --source=. --remote=origin --push
+```
+
+The controller checks hourly for a successful `check.yml` push run on the current `main` and open same-repository PR heads. For an immediate retry, run **Deploy apps** from the controller’s `main`. GitHub Deployments records successful site URLs. The controller sets squash-only merging, turns Issues, Projects, and Wiki off, and enables the repository setting that lets Patchworks open update PRs with the Actions token. GitHub combines permission to create and approve PRs in that setting. Parent organization restrictions still apply.
+
+Production provisions its own email sender. Each PR gets a separate Convex project and a Cloudflare Access-protected URL with external app email disabled. Convex previews expire according to the team plan. For sign-in and email capture during development, use [the keyless local setup](#run-locally-without-secrets). Never give an app repository the controller secrets. A production backend has an email-sending token for its Cloudflare account, so choose the account boundary based on who can maintain those backends.
+
+Optional app settings such as `AFFECT_EMAIL_FROM_NAME` and the paired PostHog settings go in `.affect/production.env` or `.affect/preview.env`. Declare new settings in the typed environment contract and bind each intended consumer there. Workflow YAML stays the same. Treat committed stage files as application configuration and keep secret values in their server-side provider. `AFFECT_` names identify the boilerplate’s configuration, independent of the app name.
+
+### Encrypted hosted profiles
+
+The Affect CLI remains available for existing encrypted development profiles and Vercel workflows. Initialize those profiles explicitly:
 
 ```sh
 bash scripts/setup.sh --hosted --team 11 --project 22 \

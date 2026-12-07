@@ -31,13 +31,6 @@ const accountId = String.repeat(32)('b')
 const zoneId = String.repeat(32)('c')
 const instances: string[] = []
 
-const trustedEnv = {
-  GITHUB_ACTIONS: 'true',
-  GITHUB_REF: 'refs/heads/main',
-  GITHUB_REF_PROTECTED: 'true',
-  GITHUB_REPOSITORY: configuredRepository,
-}
-
 const previewConfig = {
   AFFECT_GITHUB_OWNER: 'test-org',
   AFFECT_CONVEX_TEAM_ID: '123',
@@ -46,17 +39,12 @@ const previewConfig = {
   AFFECT_PREVIEW_EMAILS: 'reviewer@example.test',
   AFFECT_PREVIEW_EMAIL_FROM: 'ci@example.test',
   AFFECT_PREVIEW_EMAIL_TOKEN: 'fixture-ci-mail-token',
-  AFFECT_PREVIEW_STATE_TOKEN: 'fixture-preview-state-token',
   CLOUDFLARE_ACCOUNT_ID: accountId,
   CLOUDFLARE_API_TOKEN: 'fixture-ci-cloudflare-token',
   CONVEX_ACCESS_TOKEN: 'fixture-ci-team-token',
 }
 
 const encodeAppName = Schema.encodeSync(Schema.fromJsonString(Schema.String))
-
-const encodePreviewConfig = Schema.encodeSync(
-  Schema.fromJsonString(Schema.Record(Schema.String, Schema.String)),
-)
 
 const readObservedEnv = Schema.decodeSync(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.String)),
@@ -107,7 +95,7 @@ const fixture = ({
 }: {
   freshRepository?: boolean
   machine?: ReturnType<typeof machineFixture>
-  app?: { name: string; slug: string }
+  app?: { name: string; slug: string; domain?: string }
 } = {}) => {
   const root = scratchDirectory()
   const bin = path.join(root, 'bin')
@@ -135,7 +123,6 @@ const fixture = ({
 
   if (app !== undefined) {
     for (const relativePath of [
-      'scripts/alchemy-ci.ts',
       'scripts/alchemy-deploy.ts',
       'scripts/alchemy-env.ts',
       'scripts/alchemy-lock.ts',
@@ -155,7 +142,7 @@ const fixture = ({
     )
     writeFileSync(
       path.join(root, 'app-config.ts'),
-      `export const appName = ${encodeAppName(app.name)}\n`,
+      `export const appName = ${encodeAppName(app.name)}\nexport const appDomain = ${encodeAppName(app.domain ?? '')}\n`,
     )
     entry = path.join(root, 'scripts', 'alchemy-deploy.ts')
   }
@@ -189,10 +176,6 @@ if (invocation === 'git') {
   }
   if (args.some((arg) => arg.includes('/check.yml/runs'))) {
     console.log('${revision}\\tpush\\tcompleted\\tsuccess')
-  }
-  if (args.some((arg) => arg.includes('/contents/.github?ref=refs/heads/main'))) {
-    if (existsSync('fail-lane-check')) process.exit(8)
-    console.log(existsSync('ci-lane') ? 'true' : 'false')
   }
   if (args.includes('repos/test-org/${slug}')) {
     if (${freshRepository} && !existsSync('repo-provisioned')) {
@@ -232,10 +215,6 @@ if (invocation === 'git') {
       if (existsSync('concurrent-push')) writeFileSync('main-pushed', '')
     }
   } else if (process.env.GITHUB_TOKEN || process.env.GH_TOKEN) process.exit(3)
-  if (invocation === 'alchemy-ci-apply.ts' &&
-      (process.env.CI !== 'true' || process.env.AFFECT_PREVIEW_STATE_TOKEN !== 'fixture-preview-state-token')) {
-    process.exit(9)
-  }
   if (args.includes('plan') && (args.includes('--yes') || process.env.CI !== 'true')) process.exit(5)
   if (existsSync('fail-apply')) process.exit(6)
   if (existsSync('hold-provider')) {
@@ -280,12 +259,7 @@ setInterval(() => {
 `,
   )
 
-  for (const file of [
-    path.join(bin, 'git'),
-    path.join(bin, 'gh'),
-    nativeAlchemy,
-    path.join(root, 'scripts', 'alchemy-ci-apply.ts'),
-  ]) {
+  for (const file of [path.join(bin, 'git'), path.join(bin, 'gh'), nativeAlchemy]) {
     writeFileSync(file, mock, { mode: 0o700 })
   }
 
@@ -450,115 +424,26 @@ describe('Alchemy launcher', () => {
     expect(current.calls()).not.toContain('alchemy plan')
   })
 
-  it('routes an opted-in preview through CI while allowing local plans', () => {
+  it('refuses application GitHub Actions applies before reading credentials', () => {
     const current = fixture()
-    writeFileSync(path.join(current.root, 'ci-lane'), '')
+    const result = current.run(['prod'], { GITHUB_ACTIONS: 'true' })
 
-    const blocked = current.run(['pr-12'])
-
-    expect(blocked.status).toBe(1)
-    expect(blocked.stderr).toContain('routes preview applies through trusted GitHub Actions')
-    expect(current.calls()).not.toContain('alchemy deploy')
-
-    const plan = current.run(['--plan', 'pr-12'])
-
-    expect(plan.status).toBe(0)
-    expect(current.calls()).toContain('alchemy plan')
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('applies must run from the trusted deployment controller')
+    expect(current.calls()).toBe('')
   })
 
-  it('blocks local preview apply if GitHub cannot verify the selected lane', () => {
-    const current = fixture()
-    writeFileSync(path.join(current.root, 'fail-lane-check'), '')
+  it('rejects a direct apply for an app configured for namespace deployment', () => {
+    const app = { name: 'North Star', slug: 'north-star', domain: 'north-star.example.test' }
+    const current = fixture({ app })
 
     const result = current.run(['pr-12'])
 
     expect(result.status).toBe(1)
-    expect(result.stderr).toContain('Could not verify the preview apply lane')
-    expect(current.calls()).not.toContain('alchemy deploy')
-  })
-
-  it('runs the reviewed private preview from one CI configuration without forwarding GitHub auth', () => {
-    const current = fixture()
-    writeFileSync(path.join(current.root, 'ci-lane'), '')
-
-    const deployment = current.run(['--ci', 'pr-12', revision], {
-      ...trustedEnv,
-      AFFECT_PREVIEW_DEPLOY_CONFIG: encodePreviewConfig(previewConfig),
-      AFFECT_PREVIEW_EMAIL_FROM: 'ambient@example.test',
-      CONVEX_ACCESS_TOKEN: 'ambient-team-token',
-      GH_TOKEN: 'fixture-job-token',
-      VITE_UNDECLARED: 'ambient-marker',
-    })
-
-    expect(deployment.status).toBe(0)
-    expect(current.calls()).toContain('check.yml/runs')
-    expect(current.calls()).toContain('alchemy-ci-apply.ts')
-    expect(current.calls()).not.toMatch(/gh auth token|\/actions\/permissions\/workflow/u)
-    expect(current.observedEnv()).toMatchObject({
-      convexToken: 'fixture-ci-team-token',
-      previewEmails: 'reviewer@example.test',
-      previewSender: 'ci@example.test',
-      previewToken: 'fixture-ci-mail-token',
-      stage: 'pr-12',
-    })
-  })
-
-  it('refuses a CI apply when the repository marker was removed before launch', () => {
-    const current = fixture()
-
-    const result = current.run(['--ci', 'pr-12', revision], {
-      ...trustedEnv,
-      AFFECT_PREVIEW_DEPLOY_CONFIG: encodePreviewConfig(previewConfig),
-    })
-
-    expect(result.status).toBe(1)
-    expect(result.stderr).toContain('The trusted CI preview lane is disabled on main')
-    expect(current.calls()).not.toContain('alchemy-ci-apply.ts')
-  })
-
-  it.each([
-    ['an unprotected ref', { GITHUB_REF_PROTECTED: 'false' }, {}],
-    ['a non-main ref', { GITHUB_REF: 'refs/heads/topic' }, {}],
-    ['a different repo', { GITHUB_REPOSITORY: `test-org/${differentProject}` }, {}],
-    ['public access', {}, { AFFECT_PREVIEW_ACCESS: 'public' }],
-    ['a missing state bearer', {}, { AFFECT_PREVIEW_STATE_TOKEN: '' }],
-    ['a custom hostname', {}, { AFFECT_PREVIEW_HOST: 'custom' }],
-    ['an alternate provider profile', {}, { ALCHEMY_PROFILE: 'external' }],
-  ])('rejects %s before running Git or Alchemy', (_label, runner, overrides) => {
-    const current = fixture()
-
-    const result = current.run(['--ci', 'pr-12', revision], {
-      ...trustedEnv,
-      ...runner,
-      AFFECT_PREVIEW_DEPLOY_CONFIG: encodePreviewConfig({ ...previewConfig, ...overrides }),
-    })
-
-    expect(result.status).toBe(1)
-    expect(result.stderr).not.toContain('fixture-ci-cloudflare-token')
+    expect(result.stderr).toContain(
+      'Push this application to deploy through its namespace controller',
+    )
     expect(current.calls()).toBe('')
-  })
-
-  it('refuses a GitHub Actions apply outside the trusted preview entry point', () => {
-    const current = fixture()
-    const result = current.run(['prod'], trustedEnv)
-
-    expect(result.status).toBe(1)
-    expect(result.stderr).toContain('must use the trusted preview entry point')
-    expect(current.calls()).toBe('')
-  })
-
-  it('refuses a reviewed SHA that differs from the checkout', () => {
-    const current = fixture()
-
-    const result = current.run(['--ci', 'pr-12', String.repeat(40)('b')], {
-      ...trustedEnv,
-      AFFECT_PREVIEW_DEPLOY_CONFIG: encodePreviewConfig(previewConfig),
-    })
-
-    expect(result.status).toBe(1)
-    expect(result.stderr).toContain('does not match the reviewed preview commit')
-    expect(current.calls()).not.toContain('gh api')
-    expect(current.calls()).not.toContain('alchemy-ci-apply.ts')
   })
 
   it(

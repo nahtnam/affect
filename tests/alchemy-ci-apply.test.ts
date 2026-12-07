@@ -85,7 +85,7 @@ const providers = Layer.succeed(Fixture.Provider, {
 
 export default Stack('preview-fixture', {
   providers,
-  state: inMemoryState({ 'preview-fixture': { 'pr-12': { existing } } }),
+  state: inMemoryState({ 'preview-fixture': { 'pr-12': { existing }, prod: { existing } } }),
 }, Effect.gen(function* () {
   if (process.env.AFFECT_NATIVE_DOTENV_SENTINEL !== undefined) {
     throw new Error('The native CLI loaded a repository dotenv file.')
@@ -123,7 +123,7 @@ console.log(JSON.stringify(plan.summary))
 
   const calls = path.join(root, 'calls')
 
-  const run = (args: string[]) => {
+  const run = (args: string[], settings?: NodeJS.ProcessEnv) => {
     rmSync(calls, { force: true })
 
     return spawnSync('bun', ['--no-env-file', ...args], {
@@ -136,6 +136,7 @@ console.log(JSON.stringify(plan.summary))
         ALCHEMY_STAGE: 'pr-12',
         ALCHEMY_TELEMETRY_DISABLED: '1',
         FIXTURE_TRANSITION: transition,
+        ...settings,
       },
       encoding: 'utf-8',
       timeout: 10_000,
@@ -146,6 +147,11 @@ console.log(JSON.stringify(plan.summary))
     calls: () =>
       existsSync(calls) ? String.split(String.trim(readFileSync(calls, 'utf-8')), '\n') : [],
     run: (entry = engine) => run(['--preload', './offline.ts', entry]),
+    runProduction: (controller: boolean) =>
+      run(['--preload', './offline.ts', engine], {
+        ALCHEMY_STAGE: 'prod',
+        AFFECT_ORG_REPOSITORY_ID: controller ? '15' : undefined,
+      }),
     runNativePlan: () => {
       mkdirSync(path.join(root, '.alchemy'))
       writeFileSync(
@@ -194,6 +200,25 @@ describe('Alchemy trusted preview apply', () => {
     ])
   })
 
+  it('accepts production only through the namespace controller', () => {
+    const current = fixture('safe')
+
+    expect(current.runProduction(false).status).toBe(1)
+    expect(current.calls()).toStrictEqual([])
+
+    const allowed = current.runProduction(true)
+
+    expect({
+      status: allowed.status,
+      stdout: allowed.stdout,
+      stderr: allowed.stderr,
+    }).toStrictEqual({
+      status: 0,
+      stdout: 'Deployment plan: 1 create, 1 update, 0 unchanged.\n',
+      stderr: '',
+    })
+  })
+
   it.each([
     ['replace', { replace: 1 }],
     ['delete', { delete: 1 }],
@@ -214,7 +239,7 @@ describe('Alchemy trusted preview apply', () => {
       status: 1,
       stdout: '',
     })
-    expect(result.stderr).toContain('Trusted preview apply failed.')
+    expect(result.stderr).toContain('Trusted apply failed.')
     expect(current.calls()).toStrictEqual(['evaluate stack'])
   })
 })

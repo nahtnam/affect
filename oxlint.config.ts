@@ -43,11 +43,42 @@ export default defineConfig({
       files: [
         'scripts/alchemy-deploy.ts',
         'scripts/alchemy-lock.ts',
+        'scripts/org-deploy.ts',
+        'scripts/org-sandbox.ts',
+        'scripts/build-worker-artifact.ts',
         'tests/alchemy-ci-apply.test.ts',
         'tests/alchemy-launcher.test.ts',
+        'tests/org-sandbox.test.ts',
       ],
       rules: {
         'effecttsgo/node-builtin-import': 'off',
+      },
+    },
+    {
+      // The controller serializes deployments and validates each provider JSON response.
+      files: ['scripts/org-deploy.ts', 'scripts/org-source.ts'],
+      rules: {
+        'eslint/no-await-in-loop': 'off',
+        'anti-slop/no-unknown-parameters': 'off',
+        'anti-slop/no-unknown-returns': 'off',
+        'effecttsgo/async-function': 'off',
+        'effecttsgo/missing-pipeable-signature': 'off',
+        'effecttsgo/extends-native-error': 'off',
+        'effecttsgo/global-fetch': 'off',
+        'effecttsgo/global-json': 'off',
+      },
+    },
+    {
+      // The sandbox entry runs under native Node with no application dependencies.
+      files: ['scripts/org-sandbox.ts'],
+      rules: {
+        'effecttsgo/async-function': 'off',
+        'effecttsgo/global-json': 'off',
+        'effecttsgo/missing-pipeable-signature': 'off',
+        'effecttsgo/prefer-effect-array': 'off',
+        'effecttsgo/prefer-effect-record': 'off',
+        'effecttsgo/prefer-effect-string': 'off',
+        'anti-slop/no-runtime-typeof': 'off',
       },
     },
     {

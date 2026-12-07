@@ -21,14 +21,22 @@ const cloudflareId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/u))
 
 const stageName = Schema.String.check(Schema.isPattern(/^(?:prod|pr-[1-9][0-9]{0,8})$/u))
 
-export const configuredAlchemyProject = () =>
+const normalizeProject = (name: string) =>
   pipe(
-    appName,
+    name,
     String.trim,
     String.toLowerCase,
     String.replaceAll(/[^a-z0-9]+/gu, '-'),
     String.replaceAll(/^-|-$/gu, ''),
   )
+
+export const alchemyProjectSlug = (name: string) => {
+  const project = normalizeProject(name)
+
+  return Schema.is(slug)(project) ? project : undefined
+}
+
+export const configuredAlchemyProject = () => normalizeProject(appName)
 
 export const alchemyInvocation = (args: readonly string[]) => {
   const [stage, extra] = args
@@ -134,10 +142,12 @@ export const alchemyTarget = ({
   project,
   stage,
   env,
+  domain,
 }: {
   project: string | undefined
   stage: string
   env: NodeJS.ProcessEnv
+  domain?: string | undefined
 }) => {
   const input = Schema.decodeUnknownOption(Target)({
     project,
@@ -172,7 +182,16 @@ export const alchemyTarget = ({
     const routing =
       host === 'custom' ? { kind: 'custom' as const, ...mailZone } : workersDevRouting(env)
 
-    const hostname = workerHostname(target.project, routing)
+    if (
+      domain !== undefined &&
+      (routing.kind !== 'custom' ||
+        !Schema.is(zone)(domain) ||
+        (domain !== routing.zone && !String.endsWith(`.${routing.zone}`)(domain)))
+    ) {
+      throw new Error('The production hostname must be within the configured zone.')
+    }
+
+    const hostname = domain ?? workerHostname(target.project, routing)
 
     return {
       ...common,
@@ -182,7 +201,8 @@ export const alchemyTarget = ({
       hostname,
       origin: `https://${hostname}`,
       mailZone,
-      mailDomain: `mail.${target.project}.${mailZone.zone}`,
+      mailDomain:
+        domain === undefined ? `mail.${target.project}.${mailZone.zone}` : `mail.${domain}`,
       previewAccess: undefined,
       previewRecipients: [],
     }

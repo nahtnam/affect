@@ -1,0 +1,242 @@
+import { Schema, String } from 'effect'
+import { describe, expect, it, vi } from 'vitest'
+import { reconcileOrgDeployments } from '../scripts/org-deploy'
+import type { OrgGitHub } from '../scripts/org-source'
+
+const owner = { id: 1, login: 'owner', type: 'Organization' }
+const account = String.repeat(32)('a')
+const zoneId = String.repeat(32)('b')
+const main = String.repeat(40)('1')
+const preview = String.repeat(40)('2')
+const fork = String.repeat(40)('3')
+const tree = String.repeat(40)('4')
+const blob = String.repeat(40)('5')
+
+const fixture = (domain = 'sample.example.com') => {
+  const repo = {
+    id: 22,
+    name: 'sample-app',
+    full_name: 'owner/sample-app',
+    owner,
+    private: true,
+    visibility: 'private',
+    archived: false,
+    fork: false,
+    disabled: false,
+    default_branch: 'main',
+    has_issues: false,
+    has_wiki: false,
+    has_projects: false,
+    allow_merge_commit: false,
+    allow_rebase_merge: false,
+    allow_squash_merge: true,
+  }
+
+  const base = `repos/${repo.full_name}`
+  const actor = { id: 14 }
+  const contents = `export const appName = 'Sample app'\nexport const appDomain = '${domain}'\n`
+  const size = Buffer.byteLength(contents)
+  const head = { name: 'main', commit: { sha: main, commit: { tree: { sha: tree } } } }
+  const pr = { number: 7, state: 'open', base: { ref: 'main', repo }, head: { sha: preview, repo } }
+
+  const responses = new Map<string, unknown>([
+    ['users/owner', owner],
+    ['user', actor],
+    ['orgs/owner/repos?type=private&sort=full_name&direction=asc&per_page=100&page=1', [repo]],
+    [base, repo],
+    [`${base}/branches/main`, head],
+    [
+      `${base}/git/trees/${tree}`,
+      {
+        sha: tree,
+        truncated: false,
+        tree: [{ path: 'app-config.ts', mode: '100644', type: 'blob', sha: blob, size }],
+      },
+    ],
+    [
+      `${base}/git/blobs/${blob}`,
+      { sha: blob, size, encoding: 'base64', content: Buffer.from(contents).toString('base64') },
+    ],
+    [
+      `${base}/pulls?state=open&base=main&per_page=100&page=1`,
+      [pr, { ...pr, number: 8, head: { sha: fork, repo: { ...repo, id: 23 } } }],
+    ],
+    [`${base}/pulls/7`, pr],
+    [
+      `${base}/actions/permissions/workflow`,
+      { default_workflow_permissions: 'read', can_approve_pull_request_reviews: true },
+    ],
+    [`${base}/deployments?sha=${main}&environment=affect-prod&per_page=10`, []],
+    [`${base}/deployments?sha=${preview}&environment=affect-pr-7&per_page=10`, []],
+  ])
+
+  for (const sha of [main, preview]) {
+    responses.set(
+      `${base}/actions/workflows/check.yml/runs?head_sha=${sha}&event=push&per_page=1`,
+      {
+        workflow_runs: [
+          { head_sha: sha, event: 'push', status: 'completed', conclusion: 'success' },
+        ],
+      },
+    )
+  }
+
+  const github = vi.fn<OrgGitHub>((endpoint, method, data) => {
+    if (method === 'POST' && endpoint === `${base}/deployments`) {
+      const sha = data?.['ref']
+      const environment = data?.['environment']
+
+      if (!Schema.is(Schema.String)(sha) || !Schema.is(Schema.String)(environment)) {
+        return Promise.reject(new Error('Invalid fixture deployment'))
+      }
+
+      const deployed = { sha, creator: actor, id: sha === main ? 15 : 16 }
+
+      responses.set(`${base}/deployments?sha=${sha}&environment=${environment}&per_page=10`, [
+        deployed,
+      ])
+
+      return Promise.resolve(deployed)
+    }
+
+    if (method === 'POST' && String.endsWith('/statuses')(endpoint)) {
+      responses.set(`${endpoint}?per_page=1`, [{ creator: actor, state: data?.['state'] }])
+
+      return Promise.resolve(undefined)
+    }
+
+    if (!responses.has(endpoint)) {
+      return Promise.reject(new Error(`Unexpected GitHub fixture request: ${endpoint}`))
+    }
+
+    return Promise.resolve(responses.get(endpoint))
+  })
+
+  const cloudflare = vi.fn<Parameters<typeof reconcileOrgDeployments>[2]['cloudflare']>(
+    (endpoint) => {
+      switch (endpoint) {
+        case `zones?name=example.com&status=active&account.id=${account}&match=all`: {
+          return Promise.resolve({
+            success: true,
+            result: [{ name: 'example.com', id: zoneId, account: { id: account } }],
+            result_info: { total_count: 1 },
+          })
+        }
+
+        case `accounts/${account}/workers/subdomain`: {
+          return Promise.resolve({ success: true, result: { subdomain: 'owner' } })
+        }
+
+        case `accounts/${account}/workers/domains?hostname=${domain}`: {
+          return Promise.resolve({ success: true, result: [] })
+        }
+
+        case `zones/${zoneId}/dns_records?name=${domain}`: {
+          return Promise.resolve({ success: true, result: [], result_info: { total_pages: 1 } })
+        }
+
+        default: {
+          if (String.startsWith('zones?name=')(endpoint)) {
+            return Promise.resolve({ success: true, result: [], result_info: { total_count: 0 } })
+          }
+
+          return Promise.reject(new Error(`Unexpected Cloudflare fixture request: ${endpoint}`))
+        }
+      }
+    },
+  )
+
+  const deploy = vi.fn<Parameters<typeof reconcileOrgDeployments>[2]['deploy']>(() =>
+    Promise.resolve(),
+  )
+
+  const source = { owner: 'owner', controller: 'owner/controller', github }
+
+  const settings = {
+    accountId: account,
+    cloudflareToken: 'fixture-cf',
+    convexToken: 'fixture-convex',
+  }
+
+  const dependencies = {
+    cloudflare,
+    deploy,
+    convex: () => Promise.resolve({ type: 'teamToken', teamId: 883 }),
+    notice: () => null,
+  }
+
+  return {
+    github,
+    deploy,
+    cloudflare,
+    reconcile: () => reconcileOrgDeployments(source, settings, dependencies),
+  }
+}
+
+describe(reconcileOrgDeployments, () => {
+  it('deploys the first checked main push and same-repo PR without per-project enrollment', async () => {
+    const { reconcile, deploy, github } = fixture()
+
+    await reconcile()
+
+    const [production, pull] = deploy.mock.calls
+
+    expect(production?.[0]).toStrictEqual({
+      repository: 'owner/sample-app',
+      repositoryId: 22,
+      stage: 'prod',
+      sha: main,
+      project: 'sample-app',
+      domain: 'sample.example.com',
+    })
+    expect(pull?.[0]).toStrictEqual({ ...production?.[0], stage: 'pr-7', sha: preview })
+
+    const stageSettings = {
+      AFFECT_CLOUDFLARE_ZONE: 'example.com',
+      AFFECT_CLOUDFLARE_ZONE_ID: zoneId,
+      AFFECT_CONVEX_TEAM_ID: '883',
+      CLOUDFLARE_ACCOUNT_ID: account,
+      AFFECT_WORKERS_SUBDOMAIN: 'owner',
+      AFFECT_GITHUB_OWNER: 'owner',
+      AFFECT_PRODUCTION_HOST: 'custom',
+      AFFECT_PREVIEW_HOST: 'workers.dev',
+      AFFECT_PREVIEW_ACCESS: 'cloudflare',
+    }
+
+    expect([production?.[1], pull?.[1]]).toStrictEqual([stageSettings, stageSettings])
+    expect(github).toHaveBeenCalledWith('repos/owner/sample-app/deployments/16/statuses', 'POST', {
+      state: 'success',
+      environment_url: 'https://sample-app-pr-7.owner.workers.dev',
+      auto_inactive: false,
+    })
+
+    await reconcile()
+    expect(deploy).toHaveBeenCalledTimes(2)
+  })
+
+  it('refuses a domain outside the controller account on both main and previews', async () => {
+    const { reconcile, deploy } = fixture('sample.not-example.com')
+
+    await expect(reconcile()).rejects.toThrow('2 deployment(s) need attention')
+    expect(deploy).not.toHaveBeenCalled()
+  })
+
+  it('preserves existing DNS and can still deploy the isolated PR', async () => {
+    const { reconcile, deploy, cloudflare } = fixture()
+    const normal = cloudflare.getMockImplementation()
+
+    cloudflare.mockImplementation((endpoint) =>
+      String.includes('/dns_records?')(endpoint)
+        ? Promise.resolve({
+            success: true,
+            result: [{ name: 'sample.example.com', type: 'CNAME' }],
+            result_info: { total_pages: 1 },
+          })
+        : (normal?.(endpoint) ?? Promise.reject(new Error('No fixture responder'))),
+    )
+
+    await expect(reconcile()).rejects.toThrow('1 deployment(s) need attention')
+    expect(deploy).toHaveBeenCalledOnce()
+    expect(deploy.mock.calls[0]?.[0].stage).toBe('pr-7')
+  })
+})

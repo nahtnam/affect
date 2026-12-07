@@ -8,16 +8,11 @@ import { setImmediate as yieldToSignals, setTimeout as sleep } from 'node:timers
 import { Array, Effect, Equal, HashSet, Option, Record, Schema, String, pipe } from 'effect'
 import { parseEnv } from 'node:util'
 
-import { readTrustedPreview, validateTrustedPreviewSettings } from './alchemy-ci'
+import * as appConfig from '../app-config'
 import { alchemyEnvKeys, readAlchemyEnv } from './alchemy-env'
 import { AlchemyShutdownUnconfirmedError, withAlchemyLocks } from './alchemy-lock'
 import { verifyPreviewSource, verifyPushCheck } from './alchemy-source'
-import {
-  alchemyInvocation,
-  alchemyPreviewEmails,
-  alchemyTarget,
-  configuredAlchemyProject,
-} from './alchemy-target'
+import { alchemyInvocation, alchemyPreviewEmails, alchemyTarget } from './alchemy-target'
 
 const configKeys = [
   'AFFECT_GITHUB_OWNER',
@@ -34,18 +29,6 @@ const configKeys = [
   'CLOUDFLARE_API_TOKEN',
   'CONVEX_ACCESS_TOKEN',
 ] as const
-
-const ciKeys = [
-  'AFFECT_GITHUB_OWNER',
-  'AFFECT_CONVEX_TEAM_ID',
-  'AFFECT_WORKERS_SUBDOMAIN',
-  'AFFECT_PREVIEW_ACCESS',
-  'AFFECT_PREVIEW_EMAILS',
-  'AFFECT_PREVIEW_STATE_TOKEN',
-  'CLOUDFLARE_ACCOUNT_ID',
-  'CLOUDFLARE_API_TOKEN',
-  'CONVEX_ACCESS_TOKEN',
-] as const satisfies readonly ((typeof configKeys)[number] | 'AFFECT_PREVIEW_STATE_TOKEN')[]
 
 const shutdown = new AbortController()
 const shutdownTimeout = 30_000
@@ -367,43 +350,6 @@ const initializeRepositoryWorkflows = (
   }
 }
 
-const guardPreviewLane = ({
-  target,
-  trusted,
-}: {
-  target: ReturnType<typeof alchemyTarget>
-  trusted: boolean
-}) => {
-  if (target.production) {
-    return
-  }
-
-  const lane = gh([
-    'api',
-    '--hostname',
-    'github.com',
-    `repos/${target.repository}/contents/.github?ref=refs/heads/main`,
-    '--jq',
-    'any(.[]; .name == "affect-preview-ci" and .type == "file")',
-  ])
-
-  const enabled = String.trim(lane.stdout ?? '')
-
-  if (lane.status !== 0 || (enabled !== 'true' && enabled !== 'false')) {
-    throw new Error(
-      'Could not verify the preview apply lane. Use the trusted CI entry point once enabled.',
-    )
-  }
-
-  if (trusted && enabled === 'false') {
-    throw new Error('The trusted CI preview lane is disabled on main.')
-  }
-
-  if (!trusted && enabled === 'true') {
-    throw new Error('This repository routes preview applies through trusted GitHub Actions.')
-  }
-}
-
 const resolvePlanCredential = async ({
   target,
   settings,
@@ -430,7 +376,6 @@ const runAlchemy = async ({
   appSettings,
   plan,
   isCI,
-  trusted,
   githubToken,
 }: {
   target: ReturnType<typeof alchemyTarget>
@@ -438,8 +383,7 @@ const runAlchemy = async ({
   appSettings: NodeJS.ProcessEnv
   plan: boolean
   isCI: boolean
-  trusted: boolean
-  githubToken: string | undefined
+  githubToken: string
 }) => {
   const childEnv: NodeJS.ProcessEnv = {
     ...settings,
@@ -466,16 +410,14 @@ const runAlchemy = async ({
     childEnv['CI'] = 'true'
   }
 
-  const childArgs = trusted
-    ? ['scripts/alchemy-ci-apply.ts']
-    : [
-        // Avoid the CLI's Node-to-Bun relaunch, which reloads dotenv files.
-        './node_modules/.bin/alchemy',
-        plan ? 'plan' : 'deploy',
-        ...(plan ? [] : ['--yes']),
-        '--env-file',
-        '/dev/null',
-      ]
+  const childArgs = [
+    // Avoid the CLI's Node-to-Bun relaunch, which reloads dotenv files.
+    './node_modules/.bin/alchemy',
+    plan ? 'plan' : 'deploy',
+    ...(plan ? [] : ['--yes']),
+    '--env-file',
+    '/dev/null',
+  ]
 
   const status = await runProvider(['--no-env-file', ...childArgs], childEnv)
 
@@ -492,14 +434,12 @@ const deploy = async ({
   appSettings,
   plan,
   isCI,
-  expectedRevision,
 }: {
   target: ReturnType<typeof alchemyTarget>
   settings: NodeJS.ProcessEnv
   appSettings: NodeJS.ProcessEnv
   plan: boolean
   isCI: boolean
-  expectedRevision: string | undefined
 }) => {
   const { stage } = target
 
@@ -509,16 +449,8 @@ const deploy = async ({
 
   const revision = git(['rev-parse', 'HEAD'], true)
 
-  if (expectedRevision !== undefined && revision !== expectedRevision) {
-    throw new Error('The checkout does not match the reviewed preview commit.')
-  }
-
-  const githubToken = expectedRevision === undefined ? githubIdentity(target.owner) : undefined
+  const githubToken = githubIdentity(target.owner)
   const { repositoryUrl, seedRepository, hasOrigin } = checkRepository(target, revision)
-
-  if (!plan) {
-    guardPreviewLane({ target, trusted: expectedRevision !== undefined })
-  }
 
   const route =
     target.routing.kind === 'custom'
@@ -537,7 +469,6 @@ const deploy = async ({
     appSettings,
     plan,
     isCI,
-    trusted: expectedRevision !== undefined,
     githubToken,
   })
 
@@ -631,50 +562,23 @@ const readLocalDeployment = ({ args, isCI }: { args: string[]; isCI: boolean }) 
   return { target, settings, appSettings }
 }
 
-const readCIPreview = (request: ReturnType<typeof readTrustedPreview>) => {
-  const settings = selectSettings(ciKeys, request.settings)
-
-  const target = alchemyTarget({
-    project: configuredAlchemyProject(),
-    stage: request.stage,
-    env: settings,
-  })
-
-  const appKeys = alchemyEnvKeys(target)
-
-  validateTrustedPreviewSettings({
-    settings: request.settings,
-    allowed: [...ciKeys, ...appKeys],
-  })
-
-  if (
-    String.toLowerCase(target.repository) !== String.toLowerCase(request.repository) ||
-    target.previewAccess?.kind === 'public' ||
-    String.trim(settings['CLOUDFLARE_API_TOKEN'] ?? '') === '' ||
-    String.trim(settings['AFFECT_PREVIEW_STATE_TOKEN'] ?? '') === ''
-  ) {
-    throw new Error(
-      'Trusted CI requires its own repository, protected preview access, and Cloudflare and state tokens.',
-    )
-  }
-
-  return { target, settings, appSettings: selectSettings(appKeys, request.settings) }
-}
-
 const main = async () => {
   const args = argv.slice(2)
   const plan = args[0] === '--plan'
-  const trusted = args[0] === '--ci' ? readTrustedPreview({ args: args.slice(1), env }) : undefined
   const isCI = env['CI'] === 'true' || env['GITHUB_ACTIONS'] === 'true'
 
-  if (env['GITHUB_ACTIONS'] === 'true' && !plan && trusted === undefined) {
-    throw new Error('GitHub Actions applies must use the trusted preview entry point.')
+  if (env['GITHUB_ACTIONS'] === 'true' && !plan) {
+    throw new Error('GitHub Actions applies must run from the trusted deployment controller.')
   }
 
-  const { target, settings, appSettings } =
-    trusted === undefined
-      ? readLocalDeployment({ args: plan ? args.slice(1) : args, isCI })
-      : readCIPreview(trusted)
+  if (!plan && String.trim(appConfig.appDomain) !== '') {
+    throw new Error('Push this application to deploy through its namespace controller.')
+  }
+
+  const { target, settings, appSettings } = readLocalDeployment({
+    args: plan ? args.slice(1) : args,
+    isCI,
+  })
 
   readAlchemyEnv({ env: appSettings, target })
 
@@ -685,8 +589,7 @@ const main = async () => {
   await withAlchemyLocks({
     directory: path.join(homedir(), '.config', 'affect', 'deploy-locks'),
     target,
-    run: () =>
-      deploy({ target, settings, appSettings, plan, isCI, expectedRevision: trusted?.revision }),
+    run: () => deploy({ target, settings, appSettings, plan, isCI }),
   })
 }
 

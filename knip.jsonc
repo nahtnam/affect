@@ -6,6 +6,8 @@
       "entry": [
         "scripts/validate-development-setup.ts",
         "scripts/alchemy-ci-apply.ts",
+        "scripts/org-sandbox.ts",
+        "scripts/build-worker-artifact.ts",
         "alchemy.run.ts",
       ],
     },

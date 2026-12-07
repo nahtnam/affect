@@ -4,8 +4,8 @@ import * as Cloudflare from '@alchemy.run/cloudflare'
 import * as GitHub from '@alchemy.run/github'
 import * as Convex from '@samebase/alchemy-convex'
 import * as Alchemy from 'alchemy'
+import * as Command from 'alchemy/Command'
 import { map as mapOutput } from 'alchemy/Output'
-import { State, makeHttpStateStore } from 'alchemy/State'
 import { FetchHttpClient, HttpClient, HttpClientRequest } from 'effect/http'
 import { Array as Arr, Effect, Layer, Option, Redacted, Schema, String } from 'effect'
 
@@ -16,14 +16,37 @@ import {
   workerIngressIssue,
 } from './scripts/alchemy-target'
 
-const project = configuredAlchemyProject()
+const controllerRepository = env['AFFECT_ORG_REPOSITORY_ID']
+const controller = controllerRepository !== undefined
+const appSource = env['AFFECT_APP_SOURCE']
+const artifactDir = env['AFFECT_ARTIFACT_DIR']
+const revision = env['AFFECT_APP_REVISION']
 const externalProject = env['AFFECT_PROJECT_NAME']
+const project = controller ? externalProject : configuredAlchemyProject()
 
-if (externalProject !== undefined && externalProject !== project) {
+if (!controller && externalProject !== undefined && externalProject !== project) {
   throw new Error('The project slug must match app-config.ts.')
 }
 
-const target = alchemyTarget({ project, stage: env['ALCHEMY_STAGE'] ?? '', env })
+if (
+  controller &&
+  (!/^[1-9][0-9]*$/u.test(controllerRepository) ||
+    appSource === undefined ||
+    artifactDir === undefined ||
+    revision === undefined)
+) {
+  throw new Error('The organization controller must supply an exact source and output directory.')
+}
+
+const appDomain = controller ? env['AFFECT_APP_DOMAIN'] : undefined
+
+const target = alchemyTarget({
+  project,
+  stage: env['ALCHEMY_STAGE'] ?? '',
+  env,
+  domain: appDomain,
+})
+
 const settings = readAlchemyEnv({ env, target })
 
 const accessToken = env['CONVEX_ACCESS_TOKEN']
@@ -289,6 +312,13 @@ const stackName = `affect-${target.accountId}-${target.teamId}-${String.toLowerC
 const stackIdentity = () => {
   const account = { accountId: target.accountId }
 
+  if (controller) {
+    return {
+      name: `affect-org-${target.accountId}-${target.teamId}-${controllerRepository}`,
+      state: { ...account, workerName: 'affect-org-state' },
+    }
+  }
+
   if (!target.production) {
     return {
       name: `${stackName}_preview`,
@@ -300,58 +330,18 @@ const stackIdentity = () => {
 }
 
 const identity = stackIdentity()
-const previewStateToken = env['AFFECT_PREVIEW_STATE_TOKEN']
-
-const state = (() => {
-  if (previewStateToken === undefined) {
-    return Cloudflare.state(identity.state)
-  }
-
-  if (
-    env['CI'] !== 'true' ||
-    target.production ||
-    target.routing.kind !== 'workers.dev' ||
-    target.previewAccess.kind === 'public' ||
-    String.trim(previewStateToken) === ''
-  ) {
-    throw new Error(
-      'An explicit state token is only supported for private workers.dev CI previews.',
-    )
-  }
-
-  // Use the existing preview state API directly. Discovering its bearer on a
-  // fresh runner can otherwise upload an edge-preview Worker to recover it.
-  return Layer.effect(
-    State,
-    makeHttpStateStore({
-      url: `https://affect-preview-state.${target.routing.subdomain}.workers.dev`,
-      authToken: previewStateToken,
-      id: 'cloudflare-http',
-    }).pipe(
-      // Alchemy beta.87 Cloudflare state API. CI cannot upgrade the store.
-      Effect.tap((store) =>
-        Effect.andThen(store.getVersion(), (version) =>
-          version === 8
-            ? Effect.void
-            : Effect.die(new Error('The preview state store version is incompatible.')),
-        ),
-      ),
-      Effect.map(Effect.succeed),
-      Effect.orDie,
-    ),
-  ).pipe(Layer.provide(FetchHttpClient.layer))
-})()
 
 export default Alchemy.Stack(
   identity.name,
   {
     providers: Layer.mergeAll(
       Cloudflare.providers(),
-      target.production ? GitHub.providers() : Layer.empty,
+      target.production && !controller ? GitHub.providers() : Layer.empty,
+      controller ? Command.providers() : Layer.empty,
       Convex.providers(credentials),
       Alchemy.RandomProvider(),
     ).pipe(Layer.provideMerge(FetchHttpClient.layer)),
-    state,
+    state: Cloudflare.state(identity.state),
   },
   Effect.gen(function* stack() {
     const { stage } = yield* Alchemy.Stack
@@ -367,7 +357,7 @@ export default Alchemy.Stack(
     yield* verifyRouting
     yield* verifyWorkerIngress
 
-    if (target.production) {
+    if (target.production && !controller) {
       yield* GitHub.Repository('Repository', {
         owner: target.owner,
         name: target.project,
@@ -403,7 +393,19 @@ export default Alchemy.Stack(
       ...(target.production
         ? { type: 'prod' as const }
         : { type: 'preview' as const, name: stage }),
-      source: './convex',
+      ...(controller && appSource !== undefined
+        ? {
+            rootDir: appSource,
+            source: {
+              path: './convex',
+              command: [
+                'node',
+                new URL('scripts/org-sandbox.ts', import.meta.url).pathname,
+                'backend',
+              ],
+            },
+          }
+        : { source: './convex' }),
       env: backendEnv,
     })
 
@@ -413,8 +415,7 @@ export default Alchemy.Stack(
     // Referencing the Access output sequences route enablement after its policy is applied.
     const workersDevEnabled = access?.applicationId.pipe(mapOutput(() => true)) ?? true
 
-    const website = yield* Cloudflare.Website.Vite('Website', {
-      rootDir: './apps/web',
+    const ingress = {
       name: target.worker,
       domain:
         routing.kind === 'custom'
@@ -425,9 +426,35 @@ export default Alchemy.Stack(
         previewsEnabled: false,
       },
       compatibility: { date: '2026-10-26', flags: ['nodejs_compat'] },
-      memo: { lockfile: true },
-      env: publicEnv({ convexUrl: backend.url, convexSiteUrl: backend.siteUrl }),
-    })
+    }
+
+    const browserEnv = publicEnv({ convexUrl: backend.url, convexSiteUrl: backend.siteUrl })
+
+    const build =
+      controller && artifactDir !== undefined && revision !== undefined
+        ? yield* Command.Build('WorkerBuild', {
+            command: 'node scripts/org-sandbox.ts worker',
+            env: { ...browserEnv, AFFECT_APP_REVISION: revision },
+            outdir: artifactDir,
+            memo: false,
+            timeout: '15 minutes',
+          }).pipe(Alchemy.RemovalPolicy.retain())
+        : undefined
+
+    const website =
+      build === undefined
+        ? yield* Cloudflare.Website.Vite('Website', {
+            ...ingress,
+            rootDir: './apps/web',
+            memo: { lockfile: true },
+            env: browserEnv,
+          })
+        : yield* Cloudflare.Worker('Website', {
+            ...ingress,
+            main: build.outdir.pipe(mapOutput((path) => `${path}/modules/server-worker.js`)),
+            assets: build.outdir.pipe(mapOutput((path) => `${path}/assets`)),
+            bundle: false,
+          })
 
     return {
       repository: `https://github.com/${target.repository}`,
