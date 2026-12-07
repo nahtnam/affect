@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { platform } from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 
@@ -22,6 +23,7 @@ type Fixture = {
   storedAccount?: string
   storedController?: string
   secrets?: string[]
+  terminal?: boolean
 }
 
 const github = globalThis.String.raw`#!/bin/bash
@@ -70,6 +72,10 @@ case "$1 $2" in
     [[ "$3 $4 $5 $6 $7 $8" == '--app actions --json name --jq .[].name' ]] || unexpected "$@"
     printf '%s\n' "$FIXTURE_SECRETS"
     ;;
+  'secret set')
+    [[ -t 0 && -t 1 ]] && ! printenv GH_PROMPT_DISABLED >/dev/null || unexpected "$@"
+    [[ "$4 $5" == '--app actions' ]] || unexpected "$@"
+    ;;
   'variable set')
     [[ "$4" == --body ]] || unexpected "$@"
     [[ "$3" == CLOUDFLARE_ACCOUNT_ID || "$3" == AFFECT_DEPLOY_CONTROLLER ]] || unexpected "$@"
@@ -104,25 +110,38 @@ const fixture = (options: Fixture = {}) => {
   const run = (args: string[] = [], input = '', rejectWrite = '') => {
     writeFileSync(calls, '')
 
-    const result = spawnSync('/bin/bash', [script, ...args], {
-      cwd: directory,
-      env: {
-        HOME: directory,
-        PATH: `${directory}:/usr/bin:/bin`,
-        FIXTURE_REPO: canonicalRepo,
-        FIXTURE_ORIGIN: options.origin ?? 'git@github.com:test-org/affect.git',
-        FIXTURE_ADMIN: globalThis.String(options.admin ?? true),
-        FIXTURE_BRANCH: options.defaultBranch ?? 'main',
-        FIXTURE_ARCHIVED: globalThis.String(options.archived ?? false),
-        FIXTURE_APP_DOMAIN: options.appDomain ?? '',
-        FIXTURE_WORKFLOW: options.workflow ?? 'active',
-        FIXTURE_SECRETS: Array.join(options.secrets ?? requiredSecrets, '\n'),
-        FIXTURE_REJECT_WRITE: rejectWrite,
+    const terminalArgs =
+      platform === 'darwin'
+        ? ['-q', '/dev/null', '/bin/bash', script, ...args]
+        : ['-q', '-e', '-c', 'exec /bin/bash "$FIXTURE_SCRIPT"', '/dev/null']
+
+    const result = spawnSync(
+      '/bin/bash',
+      options.terminal === true
+        ? ['-c', 'exec script "$@" </dev/null', 'fixture', ...terminalArgs]
+        : [script, ...args],
+      {
+        cwd: directory,
+        env: {
+          HOME: directory,
+          PATH: `${directory}:/usr/bin:/bin`,
+          GH_PROMPT_DISABLED: '1',
+          FIXTURE_SCRIPT: script,
+          FIXTURE_REPO: canonicalRepo,
+          FIXTURE_ORIGIN: options.origin ?? 'git@github.com:test-org/affect.git',
+          FIXTURE_ADMIN: globalThis.String(options.admin ?? true),
+          FIXTURE_BRANCH: options.defaultBranch ?? 'main',
+          FIXTURE_ARCHIVED: globalThis.String(options.archived ?? false),
+          FIXTURE_APP_DOMAIN: options.appDomain ?? '',
+          FIXTURE_WORKFLOW: options.workflow ?? 'active',
+          FIXTURE_SECRETS: Array.join(options.secrets ?? requiredSecrets, '\n'),
+          FIXTURE_REJECT_WRITE: rejectWrite,
+        },
+        input,
+        encoding: 'utf-8',
+        timeout: 5000,
       },
-      input,
-      encoding: 'utf-8',
-      timeout: 5000,
-    })
+    )
 
     const commands = String.split(readFileSync(calls, 'utf-8'), '\n')
     const writes = Array.filter<string>(String.includes(' set '))(commands)
@@ -249,6 +268,16 @@ describe('deployment controller configuration', () => {
 
     expect(result).toMatchObject({ status: 1, writes: [] })
     expect(result.stderr).toContain('Run from a terminal to set CONVEX_ACCESS_TOKEN')
+  })
+
+  it('enables the GitHub CLI password prompt even when the parent disables it', () => {
+    const { run } = fixture({ terminal: true, storedAccount: account, secrets: [] })
+
+    const expectedWrites = Array.map(
+      (secret: string) => `secret set ${secret} --app actions --repo github.com/${canonicalRepo}`,
+    )(requiredSecrets)
+
+    expect(run()).toMatchObject({ status: 0, writes: [...expectedWrites, controllerWrite] })
   })
 
   it('requires the PIN email secret only when PIN access is requested', () => {

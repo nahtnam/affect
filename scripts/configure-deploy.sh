@@ -91,7 +91,7 @@ for name in "${required[@]}"; do
   fi
   [[ -t 0 && -t 1 ]] || fail "Run from a terminal to set $name."
   printf 'Set %s for %s.\n' "$name" "$anchor"
-  GH_PROMPT_DISABLED= gh_repo secret set "$name" --app actions ||
+  env -u GH_PROMPT_DISABLED gh secret set "$name" --app actions --repo "github.com/$anchor" ||
     fail "Check permission to set $name and rerun this command."
 done
 
