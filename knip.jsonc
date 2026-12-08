@@ -3,14 +3,7 @@
   // Bash setup and Mise activation invoke this native helper outside the TS import graph.
   "workspaces": {
     ".": {
-      "entry": [
-        "scripts/validate-development-setup.ts",
-        "scripts/alchemy-ci-apply.ts",
-        "scripts/org-sandbox.ts",
-        "scripts/org-relay.ts",
-        "scripts/build-worker-artifact.ts",
-        "alchemy.run.ts",
-      ],
+      "entry": ["scripts/validate-development-setup.ts", "alchemy.run.ts"],
     },
     "apps/web": { "entry": ["src/server-worker.ts"] },
   },

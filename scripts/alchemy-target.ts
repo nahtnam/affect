@@ -13,216 +13,115 @@ const zone = Schema.String.check(
   Schema.isPattern(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u),
 )
 
-const dnsLabel = Schema.String.check(
-  Schema.isPattern(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/u),
-)
-
+const dnsLabel = Schema.String.check(Schema.isPattern(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/iu))
 const cloudflareId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/u))
+const numericId = Schema.String.check(Schema.isPattern(/^[1-9]\d*$/u))
+const actionStage = Schema.String.check(Schema.isPattern(/^(?:prod|pr-[1-9][0-9]{0,8})$/u))
 
-const stageName = Schema.String.check(Schema.isPattern(/^(?:prod|pr-[1-9][0-9]{0,8})$/u))
+const repositoryTarget = Schema.Struct({
+  project: slug,
+  owner: Schema.String.check(Schema.isPattern(/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/iu)),
+  repositoryId: numericId,
+  accountId: cloudflareId,
+  teamId: numericId,
+  stage: actionStage,
+})
 
-const normalizeProject = (name: string) =>
-  pipe(
-    name,
+const mailZone = Schema.Struct({ zone, zoneId: cloudflareId })
+
+const previewAccess = (input: string | undefined) => {
+  if (input === undefined || input === '') {
+    return { kind: 'cloudflare' as const }
+  }
+
+  const emails = Array.map(String.trim)(String.split(input, ','))
+
+  if (!Array.every(isPreviewEmailAddress)(emails)) {
+    throw new Error('AFFECT_ACCESS_EMAILS must contain full email addresses.')
+  }
+
+  return { kind: 'email' as const, emails }
+}
+
+export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain: string }) => {
+  const project = pipe(
+    appName,
     String.trim,
     String.toLowerCase,
     String.replaceAll(/[^a-z0-9]+/gu, '-'),
     String.replaceAll(/^-|-$/gu, ''),
   )
 
-export const alchemyProjectSlug = (name: string) => {
-  const project = normalizeProject(name)
+  const parsed = Schema.decodeUnknownOption(repositoryTarget)({
+    project,
+    owner: env['GITHUB_REPOSITORY_OWNER'],
+    repositoryId: env['GITHUB_REPOSITORY_ID'],
+    accountId: env['CLOUDFLARE_ACCOUNT_ID'],
+    teamId: env['AFFECT_CONVEX_TEAM_ID'],
+    stage: env['ALCHEMY_STAGE'],
+  })
 
-  return Schema.is(slug)(project) ? project : undefined
-}
-
-export const configuredAlchemyProject = () => normalizeProject(appName)
-
-export const alchemyInvocation = (args: readonly string[]) => {
-  const [stage, extra] = args
-
-  if (extra !== undefined || !Schema.is(stageName)(stage)) {
-    throw new Error('Usage: bun run infra:deploy <prod|pr-123>')
+  if (parsed._tag === 'None') {
+    throw new Error('Invalid app slug, GitHub repository ID, deploy stage, or provider target.')
   }
 
-  const project = configuredAlchemyProject()
+  const target = parsed.value
+  const repository = `${target.owner}/${project}`
 
-  if (!Schema.is(slug)(project)) {
-    throw new Error('Invalid project slug derived from app-config.ts.')
+  if (String.toLowerCase(env['GITHUB_REPOSITORY'] ?? '') !== String.toLowerCase(repository)) {
+    throw new Error('The app name slug must match this GitHub repository.')
   }
 
-  return { project, stage }
-}
+  if (target.stage === 'prod') {
+    const configured = Schema.decodeUnknownOption(mailZone)({
+      zone: env['AFFECT_CLOUDFLARE_ZONE'],
+      zoneId: env['AFFECT_CLOUDFLARE_ZONE_ID'],
+    })
 
-export const alchemyPreviewEmails = (input: string | undefined) => {
-  const emails = Array.map((email: string) => String.trim(email))(String.split(input ?? '', ','))
+    if (configured._tag === 'None') {
+      throw new Error('Production requires AFFECT_CLOUDFLARE_ZONE and AFFECT_CLOUDFLARE_ZONE_ID.')
+    }
 
-  if (!Array.every(isPreviewEmailAddress)(emails)) {
-    throw new Error('AFFECT_PREVIEW_EMAILS must contain full email addresses.')
+    const routing = { kind: 'custom' as const, ...configured.value }
+
+    if (
+      !Schema.is(zone)(domain) ||
+      (domain !== routing.zone && !String.endsWith(`.${routing.zone}`)(domain))
+    ) {
+      throw new Error('Set appDomain to a hostname within the configured production zone.')
+    }
+
+    return {
+      ...target,
+      repository,
+      production: true as const,
+      routing,
+      worker: project,
+      hostname: domain,
+      origin: `https://${domain}`,
+      mailDomain: `mail.${domain}`,
+    }
   }
 
-  return emails
-}
+  const previewSubdomain = env['AFFECT_WORKERS_SUBDOMAIN']
 
-const Target = Schema.Struct({
-  project: slug,
-  stage: stageName,
-  owner: Schema.String.check(Schema.isPattern(/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/iu)),
-  accountId: cloudflareId,
-  teamId: Schema.String.check(Schema.isPattern(/^[1-9]\d*$/u)),
-})
-
-const configuredZone = (env: NodeJS.ProcessEnv, purpose: string) => {
-  const zoneName = env['AFFECT_CLOUDFLARE_ZONE']
-  const zoneId = env['AFFECT_CLOUDFLARE_ZONE_ID']
-
-  if (!Schema.is(zone)(zoneName) || !Schema.is(cloudflareId)(zoneId)) {
-    throw new Error(`${purpose} requires AFFECT_CLOUDFLARE_ZONE and AFFECT_CLOUDFLARE_ZONE_ID.`)
-  }
-
-  return { zone: zoneName, zoneId }
-}
-
-const workersDevRouting = (env: NodeJS.ProcessEnv) => {
-  const subdomain = env['AFFECT_WORKERS_SUBDOMAIN']
-
-  if (!Schema.is(dnsLabel)(subdomain)) {
+  if (!Schema.is(dnsLabel)(previewSubdomain)) {
     throw new Error('AFFECT_WORKERS_SUBDOMAIN must be a single DNS label.')
   }
 
-  return { kind: 'workers.dev' as const, subdomain: String.toLowerCase(subdomain) }
-}
-
-const previewRouting = (env: NodeJS.ProcessEnv) => {
-  const host = env['AFFECT_PREVIEW_HOST'] ?? 'workers.dev'
-
-  if (host === 'custom') {
-    return { kind: 'custom' as const, ...configuredZone(env, 'Custom routing') }
-  }
-
-  if (host !== 'workers.dev') {
-    throw new Error('AFFECT_PREVIEW_HOST must be workers.dev or custom.')
-  }
-
-  return workersDevRouting(env)
-}
-
-const workerHostname = (worker: string, routing: ReturnType<typeof previewRouting>) =>
-  routing.kind === 'custom'
-    ? `${worker}.${routing.zone}`
-    : `${worker}.${routing.subdomain}.workers.dev`
-
-const previewAccess = (env: NodeJS.ProcessEnv) => {
-  const emails = env['AFFECT_PREVIEW_EMAILS']
-  const access = env['AFFECT_PREVIEW_ACCESS'] ?? (emails === undefined ? 'cloudflare' : 'email')
-
-  switch (access) {
-    case 'cloudflare': {
-      return {
-        kind: 'cloudflare' as const,
-        emails: emails === undefined ? [] : alchemyPreviewEmails(emails),
-      }
-    }
-
-    case 'email': {
-      return { kind: 'email' as const, emails: alchemyPreviewEmails(emails) }
-    }
-
-    case 'public': {
-      return { kind: 'public' as const }
-    }
-
-    default: {
-      throw new Error('AFFECT_PREVIEW_ACCESS must be cloudflare, email, or public.')
-    }
-  }
-}
-
-export const alchemyTarget = ({
-  project,
-  stage,
-  env,
-  domain,
-}: {
-  project: string | undefined
-  stage: string
-  env: NodeJS.ProcessEnv
-  domain?: string | undefined
-}) => {
-  const input = Schema.decodeUnknownOption(Target)({
-    project,
-    stage,
-    owner: env['AFFECT_GITHUB_OWNER'],
-    accountId: env['CLOUDFLARE_ACCOUNT_ID'],
-    teamId: env['AFFECT_CONVEX_TEAM_ID'],
-  })
-
-  if (input._tag === 'None') {
-    throw new Error('Invalid project slug, stage, or target settings.')
-  }
-
-  const target = input.value
-  const production = target.stage === 'prod'
-
-  const common = {
-    ...target,
-    repositoryDescription: 'Provisioned by Affect Alchemy',
-    repository: `${target.owner}/${target.project}`,
-  }
-
-  if (production) {
-    const host = env['AFFECT_PRODUCTION_HOST'] ?? 'custom'
-
-    if (host !== 'custom' && host !== 'workers.dev') {
-      throw new Error('AFFECT_PRODUCTION_HOST must be workers.dev or custom.')
-    }
-
-    const mailZone = configuredZone(env, 'Production email')
-
-    const routing =
-      host === 'custom' ? { kind: 'custom' as const, ...mailZone } : workersDevRouting(env)
-
-    if (
-      domain !== undefined &&
-      (routing.kind !== 'custom' ||
-        !Schema.is(zone)(domain) ||
-        (domain !== routing.zone && !String.endsWith(`.${routing.zone}`)(domain)))
-    ) {
-      throw new Error('The production hostname must be within the configured zone.')
-    }
-
-    const hostname = domain ?? workerHostname(target.project, routing)
-
-    return {
-      ...common,
-      production: true as const,
-      routing,
-      worker: target.project,
-      hostname,
-      origin: `https://${hostname}`,
-      mailZone,
-      mailDomain:
-        domain === undefined ? `mail.${target.project}.${mailZone.zone}` : `mail.${domain}`,
-      previewAccess: undefined,
-      previewRecipients: [],
-    }
-  }
-
-  const worker = `${target.project}-${target.stage}`
-  const routing = previewRouting(env)
-  const access = previewAccess(env)
-  const hostname = workerHostname(worker, routing)
+  const subdomain = String.toLowerCase(previewSubdomain)
+  const worker = `${project}-${target.stage}`
+  const hostname = `${worker}.${subdomain}.workers.dev`
 
   return {
-    ...common,
+    ...target,
+    repository,
     production: false as const,
-    routing,
+    routing: { kind: 'workers.dev' as const, subdomain },
     worker,
     hostname,
     origin: `https://${hostname}`,
-    mailDomain: undefined,
-    previewAccess: access,
-    previewRecipients: access.kind === 'public' ? [] : access.emails,
+    previewAccess: previewAccess(env['AFFECT_PREVIEW_EMAILS']),
   }
 }
 
@@ -233,12 +132,12 @@ export const workerIngressIssue = ({
   workersDev,
   domains,
 }: {
-  target: ReturnType<typeof alchemyTarget>
+  target: ReturnType<typeof actionsTarget>
   workersDev: { enabled: boolean; previews_enabled: boolean }
   domains: readonly WorkerDomain[]
 }) => {
   if (
-    (target.routing.kind === 'custom' && workersDev.enabled) ||
+    (target.production && workersDev.enabled) ||
     Array.some<WorkerDomain>((domain) => domain.hostname !== target.hostname)(domains)
   ) {
     const deployment = target.production ? 'production' : 'preview'
@@ -248,7 +147,6 @@ export const workerIngressIssue = ({
 
   if (
     !target.production &&
-    target.previewAccess.kind !== 'public' &&
     (workersDev.previews_enabled ||
       Array.some<WorkerDomain>((domain) => domain.previews_enabled === true)(domains))
   ) {

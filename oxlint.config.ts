@@ -39,79 +39,15 @@ export default defineConfig({
   },
   overrides: [
     {
-      // Infrastructure launcher and fixtures coordinate native processes and filesystem locks.
-      files: [
-        'scripts/alchemy-deploy.ts',
-        'scripts/alchemy-lock.ts',
-        'scripts/org-deploy.ts',
-        'scripts/org-bootstrap.ts',
-        'scripts/org-event-envelope.ts',
-        'scripts/org-sandbox.ts',
-        'scripts/build-worker-artifact.ts',
-        'tests/alchemy-ci-apply.test.ts',
-        'tests/alchemy-launcher.test.ts',
-        'tests/configure-deploy.test.ts',
-        'tests/org-sandbox.test.ts',
-        'tests/org-bootstrap.test.ts',
-        'tests/org-relay.test.ts',
-      ],
+      // The CI plan fixture runs a native subprocess with isolated inputs.
+      files: ['tests/alchemy-ci-apply.test.ts'],
       rules: {
         'effecttsgo/node-builtin-import': 'off',
       },
     },
     {
-      // The controller serializes deployments and validates each provider JSON response.
-      files: [
-        'scripts/org-bootstrap.ts',
-        'scripts/org-deploy.ts',
-        'scripts/org-event-envelope.ts',
-        'scripts/org-oidc.ts',
-        'scripts/org-relay.ts',
-        'scripts/org-source.ts',
-      ],
-      rules: {
-        'eslint/no-await-in-loop': 'off',
-        'anti-slop/no-unknown-parameters': 'off',
-        'anti-slop/no-unknown-returns': 'off',
-        'effecttsgo/async-function': 'off',
-        'effecttsgo/missing-pipeable-signature': 'off',
-        'effecttsgo/extends-native-error': 'off',
-        'effecttsgo/global-fetch': 'off',
-        'effecttsgo/global-json': 'off',
-      },
-    },
-    {
-      // The sandbox entry runs under native Node with no application dependencies.
-      files: ['scripts/org-sandbox.ts'],
-      rules: {
-        'effecttsgo/async-function': 'off',
-        'effecttsgo/global-json': 'off',
-        'effecttsgo/missing-pipeable-signature': 'off',
-        'effecttsgo/prefer-effect-array': 'off',
-        'effecttsgo/prefer-effect-record': 'off',
-        'effecttsgo/prefer-effect-string': 'off',
-        'anti-slop/no-runtime-typeof': 'off',
-      },
-    },
-    {
-      // The controller validates secret inputs synchronously and uses Node's HMAC implementation.
-      files: ['scripts/org-env.ts'],
-      rules: {
-        'effecttsgo/node-builtin-import': 'off',
-        'effecttsgo/missing-pipeable-signature': 'off',
-        'effecttsgo/extends-native-error': 'off',
-      },
-    },
-    {
-      // The executable awaits native provider authentication before launching Alchemy.
-      files: ['scripts/alchemy-deploy.ts', 'scripts/alchemy-lock.ts'],
-      rules: {
-        'effecttsgo/async-function': 'off',
-      },
-    },
-    {
-      // These provider subprocess entry points own their short-lived Alchemy layers.
-      files: ['scripts/alchemy-ci-apply.ts', 'scripts/alchemy-plan-credential.ts'],
+      // The CI entry owns its short-lived Alchemy layer.
+      files: ['scripts/alchemy-ci-apply.ts'],
       rules: {
         'effecttsgo/strict-effect-provide': 'off',
       },

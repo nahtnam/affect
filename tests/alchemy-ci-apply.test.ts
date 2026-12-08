@@ -22,7 +22,7 @@ const decodeSummary = Schema.decodeSync(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Finite)),
 )
 
-const fixture = (transition: 'safe' | 'replace' | 'delete' | 'pending replacement') => {
+const fixture = (transition: 'safe' | 'noop' | 'replace' | 'delete' | 'pending replacement') => {
   const root = mkdtempSync(path.join(tmpdir(), 'affect-ci-engine-'))
   instances.push(root)
 
@@ -51,6 +51,7 @@ import { appendFileSync } from 'node:fs'
 
 const record = (call) => appendFileSync('calls', call + '\\n')
 const Fixture = Resource('Affect.Fixture')
+const version = process.env.FIXTURE_TRANSITION === 'noop' ? 'new' : 'old'
 const original = {
   resourceType: Fixture.Type,
   namespace: undefined,
@@ -61,8 +62,8 @@ const original = {
   status: 'created',
   downstream: [],
   bindings: [],
-  props: { version: 'old' },
-  attr: { version: 'old' },
+  props: { version },
+  attr: { version },
 }
 
 const transition = process.env.FIXTURE_TRANSITION
@@ -82,10 +83,13 @@ const providers = Layer.succeed(Fixture.Provider, {
   }),
   delete: ({ id }) => Effect.sync(() => record('delete ' + id)),
 })
+const resources = transition === 'noop'
+  ? { existing, new: { ...original, fqn: 'new', logicalId: 'new', instanceId: 'new-instance' } }
+  : { existing }
 
 export default Stack('preview-fixture', {
   providers,
-  state: inMemoryState({ 'preview-fixture': { 'pr-12': { existing }, prod: { existing } } }),
+  state: inMemoryState({ 'preview-fixture': { 'pr-12': resources, prod: resources } }),
 }, Effect.gen(function* () {
   if (process.env.AFFECT_NATIVE_DOTENV_SENTINEL !== undefined) {
     throw new Error('The native CLI loaded a repository dotenv file.')
@@ -132,6 +136,9 @@ console.log(JSON.stringify(plan.summary))
         HOME: root,
         PATH: env['PATH'],
         CI: 'true',
+        GITHUB_ACTIONS: 'true',
+        GITHUB_REF: 'refs/pull/12/merge',
+        GITHUB_EVENT_NAME: 'pull_request',
         BUN_OPTIONS: '--no-env-file',
         ALCHEMY_STAGE: 'pr-12',
         ALCHEMY_TELEMETRY_DISABLED: '1',
@@ -146,12 +153,8 @@ console.log(JSON.stringify(plan.summary))
   return {
     calls: () =>
       existsSync(calls) ? String.split(String.trim(readFileSync(calls, 'utf-8')), '\n') : [],
-    run: (entry = engine) => run(['--preload', './offline.ts', entry]),
-    runProduction: (controller: boolean) =>
-      run(['--preload', './offline.ts', engine], {
-        ALCHEMY_STAGE: 'prod',
-        AFFECT_ORG_REPOSITORY_ID: controller ? '15' : undefined,
-      }),
+    run: (entry = engine, settings?: NodeJS.ProcessEnv) =>
+      run(['--preload', './offline.ts', entry], settings),
     runNativePlan: () => {
       mkdirSync(path.join(root, '.alchemy'))
       writeFileSync(
@@ -165,7 +168,7 @@ console.log(JSON.stringify(plan.summary))
   }
 }
 
-describe('Alchemy trusted preview apply', () => {
+describe('Alchemy Actions apply', () => {
   afterEach(() => {
     for (const instance of instances.splice(0)) {
       rmSync(instance, { force: true, recursive: true })
@@ -190,7 +193,7 @@ describe('Alchemy trusted preview apply', () => {
 
     expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toStrictEqual({
       status: 0,
-      stdout: 'Preview plan: 1 create, 1 update, 0 unchanged.\n',
+      stdout: 'Deployment plan: 1 create, 1 update, 0 unchanged.\n',
       stderr: '',
     })
     expect(Array.sort(current.calls(), String.Order)).toStrictEqual([
@@ -200,23 +203,44 @@ describe('Alchemy trusted preview apply', () => {
     ])
   })
 
-  it('accepts production only through the namespace controller', () => {
+  it('accepts production from a push to main', () => {
     const current = fixture('safe')
 
-    expect(current.runProduction(false).status).toBe(1)
-    expect(current.calls()).toStrictEqual([])
+    const result = current.run(engine, {
+      ALCHEMY_STAGE: 'prod',
+      GITHUB_EVENT_NAME: 'push',
+      GITHUB_REF: 'refs/heads/main',
+    })
 
-    const allowed = current.runProduction(true)
-
-    expect({
-      status: allowed.status,
-      stdout: allowed.stdout,
-      stderr: allowed.stderr,
-    }).toStrictEqual({
+    expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toStrictEqual({
       status: 0,
       stdout: 'Deployment plan: 1 create, 1 update, 0 unchanged.\n',
       stderr: '',
     })
+  })
+
+  it('does not reconcile an unchanged stage', () => {
+    const current = fixture('noop')
+    const result = current.run()
+
+    expect({ status: result.status, stdout: result.stdout }).toStrictEqual({
+      status: 0,
+      stdout: 'Deployment plan: 0 create, 0 update, 2 unchanged.\n',
+    })
+    expect(current.calls()).toStrictEqual(['evaluate stack'])
+  })
+
+  it.each([
+    { ALCHEMY_STAGE: 'prod' },
+    { GITHUB_EVENT_NAME: 'workflow_dispatch' },
+    { ALCHEMY_STAGE: 'pr-34' },
+    { GITHUB_REF: 'refs/heads/topic' },
+    { GITHUB_ACTIONS: undefined },
+  ])('rejects ineligible events or refs before evaluating the stack: %j', (settings) => {
+    const current = fixture('safe')
+
+    expect(current.run(engine, settings).status).toBe(1)
+    expect(current.calls()).toStrictEqual([])
   })
 
   it.each([

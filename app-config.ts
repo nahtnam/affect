@@ -1,4 +1,4 @@
 export const appName = 'Affect'
 
-// Set the production hostname to opt in to the trusted deployment controller.
+// Set the production hostname before enabling GitHub Actions deployment.
 export const appDomain = ''

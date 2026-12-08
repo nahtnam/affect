@@ -13,45 +13,32 @@ Page routes live under `apps/web/src/routes`. The pathless layouts group `/app` 
 
 ## Setup
 
-### Deploy new projects through GitHub
+### Deploy a private app with GitHub Actions
 
-Use your existing Affect template repository in your GitHub namespace. Choose a repository whose branch writers you trust with deployment credentials. The **Deploy apps** workflow runs from its `main` on GitHub-hosted runners. New app repositories contain no deployment credentials and need no extra workflow configuration. This works for a personal account or an organization without private GitHub environments or shared organization secrets. GitHub controls the workflow queue and billing. [GitHub Actions secret scopes](https://docs.github.com/en/actions/security-for-github-actions/security-guides/using-secrets-in-github-actions)
+Run deployment from the app repository itself. A successful check on a push to `main` deploys production. A checked same-repository PR from a trusted writer can get an automatic, Access-protected preview. Forks, outsiders and bots get checks without deployment credentials. GitHub events start the workflow without a trigger token.
 
-**Once per namespace**, sign in to GitHub CLI as an admin of the existing Affect repository. Enable workers.dev and Cloudflare Access in the deployment account. From the Affect checkout, run:
+**Once per eligible organization**, grant these Actions settings to the app repositories whose writers you trust. On a personal repository or a private repository in a GitHub Free organization, set the same names as repository settings. GitHub Free private repositories cannot read organization secrets or variables. [GitHub Actions secrets](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)
 
-```sh
-bash scripts/configure-deploy.sh
-```
+| Actions settings       | What to set                                                                                                                                                                                                             |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Variables              | `CLOUDFLARE_ACCOUNT_ID`, `AFFECT_CONVEX_TEAM_ID`, `AFFECT_CLOUDFLARE_ZONE`, `AFFECT_CLOUDFLARE_ZONE_ID`                                                                                                                 |
+| Shared deploy secrets  | `CLOUDFLARE_API_TOKEN` for Workers, state, the selected DNS zone, Email Sending setup and Access if enabled. `CONVEX_ACCESS_TOKEN` is the matching team token.                                                          |
+| Production-only inputs | `AFFECT_EMAIL_TOKEN` grants Email Sending Write on the deployment account. `AFFECT_GITHUB_ADMIN_TOKEN` has repository Administration read and write on the selected app repositories for merge and Patchworks settings. |
+| Optional previews      | Set `AFFECT_WORKERS_SUBDOMAIN` to the account's workers.dev namespace. Set the `AFFECT_ACCESS_EMAILS` secret for an existing PIN identity provider, or enable the Cloudflare account identity provider.                 |
 
-The command uses the GitHub `origin`. Pass `OWNER/REPO` to select it explicitly. It asks for the Cloudflare account ID, and GitHub CLI prompts for missing credentials with input hidden. The script preserves existing entries and sets the controller variable after saving the credentials. For PIN-based Access, use `--pin-access` to also set the approved comma-separated addresses. Otherwise previews use the Cloudflare account identity provider. The setup command checks the GitHub repository, workflow and settings. The deployment verifies the provider credentials and access. [GitHub CLI secret setup](https://cli.github.com/manual/gh_secret_set)
+One Cloudflare account and one Convex team can serve both stages. The stack assigns a distinct Worker, Convex project and Access policy to each PR. Production provisions a separate email sender and previews disable app email delivery. The shipped preview job passes the shared provider tokens and excludes the production email, GitHub administration and application secrets. Those shared tokens can still reach production resources in that account and team.
 
-- `DEPLOY_GITHUB_TOKEN` needs Contents, Pull requests and Actions read, plus Administration and Deployments write for the namespace's apps. In a personal namespace, authenticate as its owner.
-- `CLOUDFLARE_API_TOKEN` needs Workers and state provisioning, zone and DNS access, Access management, Email Sending and account token creation in the deployment account.
-- `CONVEX_ACCESS_TOKEN` needs to be a team token.
+**Trust boundary.** Anyone who can edit workflows in a selected repository can reference every organization or repository Actions secret available to it. A branch condition filters the shipped jobs. It cannot restrict a hostile workflow author. Enable this deployment only for trusted writers and keep fork secret access disabled. With untrusted writers, keep deploy secrets out of the repository and run checks only. [GitHub Actions secure use](https://docs.github.com/en/actions/reference/security/secure-use)
 
-Optional, for faster deployment after checks pass, set `AFFECT_DISPATCH_TOKEN` to a fine-grained GitHub token for the existing Affect repository only, with Actions write. Run **Deploy apps** on `main` with **Install the optional wake receiver** selected, then save its printed Worker URL plus `/github` in the anchor's Actions variable `AFFECT_DEPLOY_RELAY_URL`. The convenience bootstrap below copies this public URL from `OWNER/affect` by default. Set `AFFECT_DEPLOY_CONTROLLER=OWNER/OTHER` when using a differently named anchor. For an app created with GitHub CLI, you can set the same public URL in the app's Actions variable `AFFECT_DEPLOY_RELAY_URL`. The notification workflow requests a short-lived GitHub OIDC token after a same-repository check passes. Cloudflare validates GitHub's signature, the namespace, workflow and audience, then queues the trusted workflow. Private app identity is encrypted in the dispatch input. The receiver holds only the dispatch token. [GitHub Actions OIDC](https://docs.github.com/en/actions/reference/security/oidc) · [Workflow dispatch permission](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
-
-**Per app**, set literal `appName` and `appDomain` in the Patchworks clone's `app-config.ts` and commit on `main`. Use an unused hostname in an active Cloudflare zone in the selected account. With GitHub CLI signed in and allowed to push workflow files, create the private app repository using the app name's slug:
+**Per app**, set `appName` and `appDomain` in `app-config.ts`. Choose an unused hostname in the configured zone. Commit on `main`, then create the private repository using the app name's slug:
 
 ```sh
 gh repo create OWNER/app-slug --private --source=. --remote=origin --push
 ```
 
-If you already have a private repository, set it as `origin` and run `git push -u origin main`. Keep `main` as the default branch on GitHub. If your GitHub CLI OAuth login lacks the workflow scope, run `gh auth refresh --hostname github.com --scopes workflow` once. GitHub Actions installs the app dependencies remotely. The first production deploy sets squash-only merging, disables Issues, Projects and Wiki, and enables GitHub's combined create-and-approve PR setting for Patchworks without raising the default workflow token permission. Organization policy still applies. Patchworks updates involving workflow files, a private cross-repository template, or CI triggered by bot-created PRs may need a separate Patchworks token. [GitHub CLI repository creation](https://cli.github.com/manual/gh_repo_create)
+For an existing private app repository, use `git push -u origin main`. Keep `main` as the default branch and use a GitHub login that can push workflow files. GitHub installs app dependencies. The production job configures squash-only merges, disables Issues, Projects and Wiki, and allows Actions to create and approve Patchworks PRs without changing the default workflow token permission. Organization policy still applies. [GitHub CLI repository creation](https://cli.github.com/manual/gh_repo_create)
 
-For keyless local development run `bash scripts/setup.sh --local`, then follow [Run locally without secrets](#run-locally-without-secrets). To use Affect's convenience bootstrap for the first push, run that same setup command first, then run `MISE_NO_ENV=1 bash scripts/mise.sh exec -- bun run infra:bootstrap` before creating a remote. The bootstrap uses the app slug and applies repository preferences before pushing. Append an organization login to create the repository there. If bootstrap stops after creation, fix the reported error and rerun it from the same checkout and `main` commit. Recovery checks the original GitHub repository ID.
-
-The default workflow discovers pending checked app commits at minutes 7 and 37 each hour. GitHub can delay scheduled runs and disables them after 60 days without activity on a public anchor. The optional wake receiver can still queue the app after a successful push or same-repo PR check. Both paths recheck current `main` and open same-repo PR heads before any deploy. The workflow provisions the Worker and Convex backend, records URLs and failure details in the private app's **Deployments**, and suppresses app details in public runner logs. The public anchor still exposes workflow activity and timing. Use **Deploy apps** to queue a manual run or retry. [GitHub scheduled workflow behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
-
-Discovery schedules up to 48 jobs per day, or 1,440 in a 30-day month. Standard GitHub-hosted runners are free on public repositories. On a private anchor, discovery and deploy jobs use the owner's included compute. Private app checks use private compute in either setup. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
-
-```sh
-gh workflow run org-deploy.yml --repo OWNER/AFFECT -f repository_id="$(gh api repos/OWNER/app-slug --jq .id)"
-```
-
-Production provisions its own email sender. Cloudflare's Workers Free plan limits sending to verified recipients. A PR gets an Access-protected URL and separate Convex project with external app email disabled. Closing a PR stops future deploys and leaves its resources in place. Local development remains keyless and uses [the email capture inbox](#run-locally-without-secrets). Production code receives an account-scoped email-sending token. Choose the Cloudflare account based on who can push app `main`. [Cloudflare Email Service](https://developers.cloudflare.com/email-service/) · [Convex deployment types](https://docs.convex.dev/production/multiple-deployments)
-
-Optional public settings such as `AFFECT_EMAIL_FROM_NAME` and the paired PostHog settings go in `.affect/production.env` or `.affect/preview.env`. For an app-owned secret, declare its server consumers and stages in `.affect/env.json` on `main`:
+Optional stage values can be added to repository Actions secrets `AFFECT_PRODUCTION_APP_SECRETS` and `AFFECT_PREVIEW_APP_SECRETS` as JSON objects keyed by `APP_…` names. Declare each key's consumers and stages in `.affect/env.json`. For example:
 
 ```json
 {
@@ -59,7 +46,7 @@ Optional public settings such as `AFFECT_EMAIL_FROM_NAME` and the paired PostHog
 }
 ```
 
-For app repository ID `123`, set or rotate exactly one value with `gh secret set APP_123_PRODUCTION_SERVICE_KEY --repo OWNER/AFFECT`. Use `PREVIEW` for the value shared by that app's PR stages. A stock clone needs none. The workflow selects up to 12 declared stage values per app, validates each selected value, and routes it only to the declared Convex or Worker runtime. GitHub caps the anchor at 100 repository secrets, including existing credentials and all app values. For Convex, declare the matching variable in its native environment schema. Run **Deploy apps** after a rotation to reconcile the same commit. [GitHub Actions secret limits](https://docs.github.com/en/actions/reference/security/secrets#limits-for-secrets)
+The deploy validates declared names and routes each value to its listed server runtimes. For Convex, also declare the matching variable in its native environment schema. A new app needs neither optional secret. Rerun the checked deploy after rotation. The Alchemy apply gate stops when a plan requires adoption, replacement or removal. If an older stack already owns the app resources, inspect its state before migrating.
 
 ### Encrypted hosted profiles
 
@@ -207,20 +194,22 @@ The combined integration guide is a starting point. This project additionally re
 
 ## Run locally without secrets
 
-Run `bash scripts/setup.sh --local` once per checkout while online. From any fresh shell in
-that checkout, run `bun run dev`, or use the explicit background commands:
+Use an installed [Mise](https://mise.jdx.dev/installing-mise.html) from the checkout root:
 
 ```sh
-local_app() { bash scripts/mise.sh exec -- bun --no-env-file run "local:$@"; }
-local_app start --seed   # prints URL=<origin> when ready
-local_app seed           # safe to repeat; customize convex/seed.ts
-local_app code           # gets a fresh Better Auth code for demo@example.test
+mise trust mise.toml
+mise install
+bun install --frozen-lockfile
+bun run local:seed  # optional demo data, safe to repeat
+bun run dev
 ```
+
+Use `mise exec -- bun …` for each Bun command if Mise is not activated in the current shell. First use downloads the pinned anonymous Convex backend. The only app-specific launcher here selects the checkout's anonymous target, excludes hosted credentials, and keeps the backend and browser origin isolated across checkouts.
 
 Open the printed URL. In that page’s browser console run the following and enter
 the code at the prompt. Browser automation can run the same fetch in page context
-with the code supplied as an argument. The local command uses the internal email
-capture action. Better Auth verifies the OTP and sets the browser session cookie.
+with the code supplied as an argument. Run `bun run local:code` in another shell for the captured demo code. The local
+command uses the internal email capture action. Better Auth verifies the OTP and sets the browser session cookie.
 
 ```js
 const response = await fetch('/api/auth/sign-in/email-otp', {
@@ -231,17 +220,14 @@ const response = await fetch('/api/auth/sign-in/email-otp', {
 if (response.ok) location.assign('/app')
 ```
 
-`local_app stop` preserves data. `local_app reset` stops the instance and
-erases its local application data. Run `local_app start` without `--seed` for an
-empty app after reset. Each checkout has its own ports and state in `.setup.local/`.
+`bun run local:stop` preserves data. `bun run local:reset` stops the instance and
+erases its local application data. Run `bun run dev` for an empty app after reset. Each checkout has its own ports and state in `.setup.local/`.
 
 Convex [anonymous mode](https://docs.convex.dev/cli/agent-mode) downloads the backend and
 stores its database in the CLI project's `.convex/local/default/`. Affect keeps that project
 under `.setup.local/anonymous/` so an existing hosted profile cannot select the target.
-Setup downloads the CLI-selected backend and dashboard into the toolchain’s writable XDG cache, shared
-across checkouts. If the toolchain falls back to checkout storage, the backend uses an
-owner-only cache in the system temporary directory. Start, seed, and reset work offline.
-Reset keeps the checkout’s CLI identity so Convex can reopen an empty database offline.
+First use downloads the CLI-selected backend. Later runs can reuse its cached binary
+offline. Reset keeps the checkout’s CLI identity so Convex can reopen an empty database offline.
 Vite inherits the URLs selected by Convex. The launcher chooses a free web port and gives
 each checkout a distinct localhost hostname to isolate browser cookies. It pipes local settings
 through [convex env set](https://docs.convex.dev/cli/reference/env) and starts Vite with

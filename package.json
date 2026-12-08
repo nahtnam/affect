@@ -7,8 +7,6 @@
   ],
   "type": "module",
   "scripts": {
-    "infra:bootstrap": "bun --config=/dev/null --no-env-file scripts/org-bootstrap.ts",
-    "infra:deploy": "bun --no-env-file scripts/alchemy-deploy.ts",
     "local:seed": "node scripts/local.ts seed",
     "local:reset": "node scripts/local.ts reset",
     "local:code": "node scripts/local.ts code",
@@ -39,13 +37,10 @@
     "better-auth": "1.7.18",
     "convex": "1.49.0",
     "convex-helpers": "0.1.133",
-    "effect": "4.1.4",
-    "jose": "6.2.16"
+    "effect": "4.1.4"
   },
   "devDependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.87",
-    "@alchemy.run/cloudflare-runtime": "2.0.0-beta.87",
-    "@alchemy.run/github": "2.0.0-beta.87",
     "@convex-dev/eslint-plugin": "5.0.1",
     "@dotenvx/dotenvx": "2.38.0",
     "@dotenvx/primitives": "3.3.1",

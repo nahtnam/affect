@@ -6,12 +6,19 @@ import { env, stderr, stdout } from 'node:process'
 
 const applyDeployment = Effect.gen(function* applyDeployment() {
   const stage = env['ALCHEMY_STAGE']
-  const controller = env['AFFECT_ORG_REPOSITORY_ID'] !== undefined
+  const event = env['GITHUB_EVENT_NAME']
+  const ref = env['GITHUB_REF']
+
+  const pullNumber = /^refs\/pull\/(?<number>[1-9][0-9]{0,8})\/merge$/u.exec(ref ?? '')?.groups?.[
+    'number'
+  ]
 
   if (
-    env['CI'] !== 'true' ||
-    stage === undefined ||
-    (!/^pr-[1-9][0-9]{0,8}$/u.test(stage) && !(controller && stage === 'prod'))
+    env['GITHUB_ACTIONS'] !== 'true' ||
+    !(
+      (event === 'push' && ref === 'refs/heads/main' && stage === 'prod') ||
+      (event === 'pull_request' && pullNumber !== undefined && stage === `pr-${pullNumber}`)
+    )
   ) {
     return yield* Effect.die(new Error('The CI engine requires an authorized deployment stage.'))
   }
@@ -23,7 +30,7 @@ const applyDeployment = Effect.gen(function* applyDeployment() {
     stage,
     envFile: '/dev/null',
     operation: 'deploy',
-    updateStateStore: controller,
+    updateStateStore: true,
   })
 
   const { create, update, noop, adopted, replace, delete: removed, orphaned, run } = plan.summary
@@ -40,9 +47,7 @@ const applyDeployment = Effect.gen(function* applyDeployment() {
     )
   }
 
-  stdout.write(
-    `${controller ? 'Deployment' : 'Preview'} plan: ${create} create, ${update} update, ${noop} unchanged.\n`,
-  )
+  stdout.write(`Deployment plan: ${create} create, ${update} update, ${noop} unchanged.\n`)
 
   return yield* Effect.asVoid(
     Effect.when(Alchemist.apply(plan), Effect.succeed(Alchemist.hasChanges(plan))),

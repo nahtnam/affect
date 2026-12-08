@@ -1,24 +1,14 @@
-import { inspect } from 'node:util'
 import type { ViteProps } from '@alchemy.run/cloudflare/Website'
 import type { InputProps } from 'alchemy/Input'
 import { fromEffect } from 'alchemy/Output'
-import { Effect, Redacted, Schema } from 'effect'
+import { Effect, Redacted } from 'effect'
 import { describe, expect, expectTypeOf, it, vi } from 'vitest'
-import { alchemyBindings, alchemyEnvKeys, readAlchemyEnv } from '../scripts/alchemy-env'
-
-const production = { production: true, previewRecipients: [] }
-
-const preview = {
-  production: false,
-  previewRecipients: ['reviewer@example.test'],
-}
-
-const publicPreview = { ...preview, previewRecipients: [] }
-
-const previewEmailEnv = {
-  AFFECT_PREVIEW_EMAIL_FROM: 'preview+auth@example.test',
-  AFFECT_PREVIEW_EMAIL_TOKEN: 'fixture-preview-token',
-}
+import {
+  alchemyAppBindings,
+  alchemyBindings,
+  alchemyEmailToken,
+  readAlchemyEnv,
+} from '../scripts/alchemy-env'
 
 const productionEmail = {
   sender: 'auth@mail.example.test',
@@ -37,114 +27,71 @@ const urls = {
   convexSiteUrl: 'https://affect.convex.site',
 }
 
+describe(alchemyAppBindings, () => {
+  const declared = `{
+    "APP_PRIVATE_API": { "stages": ["production"], "consumers": ["convex"] },
+    "APP_PREVIEW_LABEL": { "stages": ["preview"], "consumers": ["worker"] }
+  }`
+
+  const values = '{"APP_PRIVATE_API":"fixture-prod","APP_PREVIEW_LABEL":"fixture-preview"}'
+
+  it('routes only the declared bindings for the selected stage and consumer', () => {
+    expect(alchemyAppBindings({ declarations: declared, values, production: true })).toStrictEqual({
+      convex: { APP_PRIVATE_API: 'fixture-prod' },
+      worker: {},
+    })
+    expect(alchemyAppBindings({ declarations: declared, values, production: false })).toStrictEqual(
+      {
+        convex: {},
+        worker: { APP_PREVIEW_LABEL: 'fixture-preview' },
+      },
+    )
+  })
+
+  it('rejects undeclared public keys and missing stage values without printing secrets', () => {
+    expect(() =>
+      alchemyAppBindings({
+        declarations: '{"VITE_PRIVATE_API":{"consumers":["worker"],"stages":["production"]}}',
+        values,
+        production: true,
+      }),
+    ).toThrow(/^\.affect\/env\.json has an invalid format\.$/u)
+    expect(() =>
+      alchemyAppBindings({ declarations: declared, values: '{}', production: true }),
+    ).toThrow('Set APP_PRIVATE_API in the production application secret.')
+  })
+})
+
 describe('Alchemy application inputs', () => {
-  it('disables email and skips delivery credentials in previews without recipients', () => {
-    const settings = readAlchemyEnv({ env: previewEmailEnv, target: publicPreview })
+  it('disables app email in previews even if a production delivery token is available', () => {
+    const settings = readAlchemyEnv({
+      env: { AFFECT_EMAIL_TOKEN: 'fixture-production-token' },
+      production: false,
+    })
+
     const { backendEnv } = alchemyBindings({ settings, outputs })
 
-    if (settings.production) {
-      throw new Error('Expected preview settings.')
-    }
-
-    expect(settings.email.sender).toBe('')
-    expect(Redacted.value(settings.email.token)).toBe('')
+    expect(backendEnv.EMAIL_FROM).toBe('')
+    expect(Redacted.value(backendEnv.CLOUDFLARE_API_TOKEN)).toBe('')
     expect(backendEnv.PREVIEW_EMAIL_DELIVERY_DISABLED).toBe('true')
-    expect(alchemyEnvKeys(publicPreview)).not.toContain('AFFECT_PREVIEW_EMAIL_TOKEN')
   })
 
-  it('restricts delivery to explicit preview recipients and keeps production unrestricted', () => {
-    expect(
-      alchemyBindings({
-        settings: readAlchemyEnv({ env: previewEmailEnv, target: preview }),
-        outputs,
-      }).backendEnv.PREVIEW_EMAIL_ALLOWED_RECIPIENTS,
-    ).toBe('reviewer@example.test')
-    expect(
-      alchemyBindings({
-        settings: readAlchemyEnv({ env: {}, target: production }),
-        outputs,
-      }).backendEnv.PREVIEW_EMAIL_DELIVERY_DISABLED,
-    ).toBeUndefined()
-  })
-
-  it('lists only the externally supplied app environment names', () => {
-    const common = ['AFFECT_EMAIL_FROM_NAME', 'AFFECT_POSTHOG_HOST', 'AFFECT_POSTHOG_KEY']
-    expect(alchemyEnvKeys(production)).toStrictEqual(common)
-    expect(alchemyEnvKeys(preview)).toStrictEqual([
-      ...common,
-      'AFFECT_PREVIEW_EMAIL_FROM',
-      'AFFECT_PREVIEW_EMAIL_TOKEN',
-    ])
-    expect(alchemyEnvKeys(publicPreview)).toStrictEqual(common)
-  })
-
-  it('ignores preview email credentials in production', () => {
-    const settings = readAlchemyEnv({
-      env: { ...previewEmailEnv, AFFECT_PREVIEW_EMAIL_TOKEN: '' },
-      target: production,
-    })
-
-    expect(settings.email).toBeUndefined()
-    expect(alchemyBindings({ settings, outputs }).backendEnv).toMatchObject({
-      EMAIL_FROM: productionEmail.sender,
-      CLOUDFLARE_API_TOKEN: productionEmail.token,
-    })
-  })
-
-  it('binds preview delivery credentials only to the backend', () => {
-    const { AFFECT_PREVIEW_EMAIL_FROM: sender, AFFECT_PREVIEW_EMAIL_TOKEN: token } = previewEmailEnv
-    const settings = readAlchemyEnv({ env: previewEmailEnv, target: preview })
-    const { backendEnv, publicEnv } = alchemyBindings({ settings, outputs })
-
-    expect({
-      sender: backendEnv.EMAIL_FROM,
-      token: Redacted.value(backendEnv.CLOUDFLARE_API_TOKEN),
-    }).toStrictEqual({ sender, token })
-    expect(inspect(settings)).not.toContain(token)
-    expect(Schema.encodeSync(Schema.fromJsonString(Schema.Unknown))(backendEnv)).not.toContain(
-      token,
+  it('requires a nonblank production email token and redacts its value', () => {
+    expect(() => alchemyEmailToken({ AFFECT_EMAIL_TOKEN: '  ' })).toThrow('AFFECT_EMAIL_TOKEN')
+    expect(alchemyEmailToken({ AFFECT_EMAIL_TOKEN: 'fixture-production-token' })).toStrictEqual(
+      productionEmail.token,
     )
-    expect(publicEnv(urls)).toStrictEqual({
-      VITE_SITE_URL: outputs.origin,
-      VITE_CONVEX_URL: urls.convexUrl,
-      VITE_CONVEX_SITE_URL: urls.convexSiteUrl,
-    })
-  })
-
-  it('requires both delivery credentials for a preview with recipients', () => {
-    expect(() => readAlchemyEnv({ env: {}, target: preview })).toThrow('AFFECT_PREVIEW_EMAIL_FROM')
-    expect(() =>
-      readAlchemyEnv({
-        env: { AFFECT_PREVIEW_EMAIL_FROM: previewEmailEnv.AFFECT_PREVIEW_EMAIL_FROM },
-        target: preview,
-      }),
-    ).toThrow('AFFECT_PREVIEW_EMAIL_TOKEN')
-  })
-
-  it.each([
-    { field: 'AFFECT_PREVIEW_EMAIL_FROM', value: 'fixture-name <auth@example.test>' },
-    {
-      field: 'AFFECT_PREVIEW_EMAIL_FROM',
-      value: 'fixture-name@example..test',
-    },
-    { field: 'AFFECT_PREVIEW_EMAIL_TOKEN', value: '   ' },
-    { field: 'AFFECT_PREVIEW_EMAIL_TOKEN', value: 'fixture-token\r\n' },
-    { field: 'AFFECT_EMAIL_FROM_NAME', value: 'fixture-name\u2028' },
-  ])('rejects invalid $field with a value-free error', ({ field, value }) => {
-    expect(() =>
-      readAlchemyEnv({ env: { ...previewEmailEnv, [field]: value }, target: preview }),
-    ).toThrow(new RegExp(`^${field} must be [^.]+\\.$`, 'u'))
   })
 
   it('requires the PostHog settings as a pair', () => {
     expect(() =>
       readAlchemyEnv({
         env: { AFFECT_POSTHOG_HOST: 'https://events.example.test' },
-        target: production,
+        production: true,
       }),
     ).toThrow('Set both AFFECT_POSTHOG_HOST and AFFECT_POSTHOG_KEY, or omit both.')
     expect(() =>
-      readAlchemyEnv({ env: { AFFECT_POSTHOG_KEY: 'fixture-key' }, target: production }),
+      readAlchemyEnv({ env: { AFFECT_POSTHOG_KEY: 'fixture-key' }, production: true }),
     ).toThrow('Set both AFFECT_POSTHOG_HOST and AFFECT_POSTHOG_KEY, or omit both.')
   })
 
@@ -161,7 +108,7 @@ describe('Alchemy application inputs', () => {
     expect(() =>
       readAlchemyEnv({
         env: { AFFECT_POSTHOG_HOST: host, AFFECT_POSTHOG_KEY: 'fixture-key' },
-        target: production,
+        production: true,
       }),
     ).toThrow(
       /^AFFECT_POSTHOG_HOST must be an HTTPS origin without credentials, a path, a query, or a fragment\.$/u,
@@ -175,7 +122,7 @@ describe('Alchemy application inputs', () => {
     expect(() =>
       readAlchemyEnv({
         env: { AFFECT_POSTHOG_HOST: 'https://events.example.test', AFFECT_POSTHOG_KEY: key },
-        target: production,
+        production: true,
       }),
     ).toThrow(
       /^AFFECT_POSTHOG_KEY must be a nonblank PostHog project key without control characters\.$/u,
@@ -185,7 +132,7 @@ describe('Alchemy application inputs', () => {
 
 describe('Alchemy application bindings', () => {
   it('omits optional settings and binds an empty redacted analytics token by default', () => {
-    const settings = readAlchemyEnv({ env: {}, target: production })
+    const settings = readAlchemyEnv({ env: {}, production: true })
     const { backendEnv, publicEnv } = alchemyBindings({ settings, outputs })
 
     expect(backendEnv).toStrictEqual({
@@ -205,7 +152,7 @@ describe('Alchemy application bindings', () => {
   })
 
   it('requires generated production email outputs', () => {
-    const settings = readAlchemyEnv({ env: previewEmailEnv, target: production })
+    const settings = readAlchemyEnv({ env: {}, production: true })
 
     expect(() => alchemyBindings({ settings, outputs: { ...outputs, email: undefined } })).toThrow(
       'Production requires generated email bindings.',
@@ -215,7 +162,6 @@ describe('Alchemy application bindings', () => {
   it('copies only allowlisted settings to Vite, even with ambient credentials', () => {
     const settings = readAlchemyEnv({
       env: {
-        ...previewEmailEnv,
         AFFECT_EMAIL_FROM_NAME: '  Affect Team  ',
         AFFECT_POSTHOG_HOST: 'https://Events.example.test:443/',
         AFFECT_POSTHOG_KEY: '  fixture-public-key  ',
@@ -224,7 +170,7 @@ describe('Alchemy application bindings', () => {
         VITE_UNRELATED: 'fixture-unrelated',
         VITE_CONVEX_URL: 'https://wrong.example.test',
       },
-      target: preview,
+      production: false,
     })
 
     const { backendEnv, publicEnv } = alchemyBindings({ settings, outputs })
@@ -270,7 +216,7 @@ describe('Alchemy application bindings', () => {
     const convexSiteUrl = deferred(urls.convexSiteUrl)
 
     const { backendEnv, publicEnv } = alchemyBindings({
-      settings: readAlchemyEnv({ env: {}, target: production }),
+      settings: readAlchemyEnv({ env: {}, production: true }),
       outputs: {
         authSecret,
         origin,

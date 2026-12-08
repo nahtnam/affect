@@ -1,7 +1,7 @@
 import type { DeploymentInput } from '@samebase/alchemy-convex'
 import type { Output } from 'alchemy/Output'
 import type { EnvFromDefinition } from 'convex/server'
-import { Array, Redacted, Schema } from 'effect'
+import { Array, Record, Redacted, Schema, String } from 'effect'
 import type envDefinition from '../convex/envDefinition'
 import type { publicEnv as publicEnvKeys } from '../convex/envDefinition'
 
@@ -12,13 +12,6 @@ const singleLine = Schema.String.check(
 const trimmedLine = singleLine.pipe(Schema.decodeTo(Schema.Trim))
 const token = trimmedLine.check(Schema.isNonEmpty())
 const emailToken = Schema.RedactedFromValue(token)
-
-const emailAddress = singleLine.check(
-  Schema.isMaxLength(254),
-  Schema.isPattern(
-    /^[a-z\d!#$%&'+/=?^_`{|}~-]+(?:\.[a-z\d!#$%&'+/=?^_`{|}~-]+)*@(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)+[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/iu,
-  ),
-)
 
 const httpsOrigin = singleLine
   .check(Schema.isPattern(/^https:\/\/[^/?#\\@\s]+\/?$/iu))
@@ -40,34 +33,92 @@ const inputs = {
     schema: token,
     requirement: 'be a nonblank PostHog project key without control characters',
   },
-  previewSender: {
-    name: 'AFFECT_PREVIEW_EMAIL_FROM',
-    schema: emailAddress,
-    requirement: 'be a full sender email address',
-  },
-  previewToken: {
-    name: 'AFFECT_PREVIEW_EMAIL_TOKEN',
+  productionToken: {
+    name: 'AFFECT_EMAIL_TOKEN',
     schema: emailToken,
     requirement: 'be a nonblank Email Sending token without control characters',
   },
 } as const
 
-const sharedNames = [inputs.senderName.name, inputs.posthogHost.name, inputs.posthogKey.name]
+const bindingName = Schema.String.check(
+  Schema.isMaxLength(256),
+  Schema.isPattern(/^APP_[A-Z0-9_]+$/u),
+)
 
-type EnvTarget = {
-  production: boolean
-  previewRecipients: readonly string[]
-}
+const bindingConsumer = Schema.Literals(['convex', 'worker'])
+const bindingStage = Schema.Literals(['production', 'preview'])
 
-const needsPreviewEmail = (target: EnvTarget) =>
-  !target.production && target.previewRecipients.length > 0
+const bindingDeclarations = Schema.fromJsonString(
+  Schema.Record(
+    bindingName,
+    Schema.Struct({
+      consumers: Schema.Array(bindingConsumer).check(Schema.isNonEmpty(), Schema.isUnique()),
+      stages: Schema.Array(bindingStage).check(Schema.isNonEmpty(), Schema.isUnique()),
+    }),
+  ),
+)
 
-export const alchemyEnvKeys = (target: EnvTarget) => {
-  if (!needsPreviewEmail(target)) {
-    return sharedNames
+const bindingValues = Schema.fromJsonString(Schema.Record(bindingName, Schema.String))
+const bindingLimits = { convex: 8 * 1024, worker: 5000 }
+
+const readBindingsJson = <T>(
+  schema: Schema.Codec<T, string>,
+  raw: string | undefined,
+  limit: number,
+  label: string,
+) => {
+  if (raw !== undefined && Buffer.byteLength(raw) > limit) {
+    throw new Error(`${label} exceeds its size limit.`)
   }
 
-  return [...sharedNames, inputs.previewSender.name, inputs.previewToken.name]
+  const decoded = Schema.decodeOption(schema)(raw ?? '{}', { onExcessProperty: 'error' })
+
+  if (decoded._tag === 'None') {
+    throw new Error(`${label} has an invalid format.`)
+  }
+
+  return decoded.value
+}
+
+export const alchemyAppBindings = ({
+  declarations,
+  values,
+  production,
+}: {
+  declarations: string | undefined
+  values: string | undefined
+  production: boolean
+}) => {
+  const declared = readBindingsJson(bindingDeclarations, declarations, 4096, '.affect/env.json')
+  const configured = readBindingsJson(bindingValues, values, 48 * 1024, 'AFFECT_APP_SECRETS')
+  const stage = production ? 'production' : 'preview'
+
+  const bindings: Record<typeof bindingConsumer.Type, Record<string, string>> = {
+    convex: {},
+    worker: {},
+  }
+
+  for (const [name, declaration] of Record.toEntries(declared)) {
+    if (!Array.contains(declaration.stages, stage)) {
+      continue
+    }
+
+    const value = configured[name]
+
+    if (value === undefined || String.trim(value) === '' || String.includes('\0')(value)) {
+      throw new Error(`Set ${name} in the ${stage} application secret.`)
+    }
+
+    for (const consumer of declaration.consumers) {
+      if (Buffer.byteLength(value) > bindingLimits[consumer]) {
+        throw new Error(`${name} exceeds the ${consumer} binding size limit.`)
+      }
+
+      bindings[consumer][name] = value
+    }
+  }
+
+  return bindings
 }
 
 const readInput = <T>(
@@ -88,7 +139,15 @@ const readInput = <T>(
   return value.value
 }
 
-export const readAlchemyEnv = ({ env, target }: { env: NodeJS.ProcessEnv; target: EnvTarget }) => {
+export const alchemyEmailToken = (env: NodeJS.ProcessEnv) => readInput(env, inputs.productionToken)
+
+export const readAlchemyEnv = ({
+  env,
+  production,
+}: {
+  env: NodeJS.ProcessEnv
+  production: boolean
+}) => {
   const { senderName, posthogHost, posthogKey } = inputs
   const hasPosthogHost = env[posthogHost.name] !== undefined
   const hasPosthogKey = env[posthogKey.name] !== undefined
@@ -97,26 +156,12 @@ export const readAlchemyEnv = ({ env, target }: { env: NodeJS.ProcessEnv; target
     throw new Error(`Set both ${posthogHost.name} and ${posthogKey.name}, or omit both.`)
   }
 
-  const common = {
+  return {
+    production,
     senderName: env[senderName.name] === undefined ? undefined : readInput(env, senderName),
     posthog: hasPosthogHost
       ? { host: readInput(env, posthogHost).origin, key: readInput(env, posthogKey) }
       : undefined,
-  }
-
-  if (target.production) {
-    return { ...common, production: true as const, email: undefined }
-  }
-
-  const previewEmail = needsPreviewEmail(target)
-    ? { sender: readInput(env, inputs.previewSender), token: readInput(env, inputs.previewToken) }
-    : { sender: '', token: Redacted.make('') }
-
-  return {
-    ...common,
-    production: false as const,
-    email: previewEmail,
-    recipients: target.previewRecipients,
   }
 }
 
@@ -165,7 +210,7 @@ export const alchemyBindings = <
     email?: { sender: Sender; token: Token } | undefined
   }
 }) => {
-  const email = settings.production ? outputs.email : settings.email
+  const email = settings.production ? outputs.email : { sender: '', token: Redacted.make('') }
 
   if (email === undefined) {
     throw new Error('Production requires generated email bindings.')
@@ -184,13 +229,8 @@ export const alchemyBindings = <
   } as const
 
   const backendEnv: typeof requiredBackendEnv &
-    Pick<
-      BackendEnv,
-      | 'EMAIL_FROM_NAME'
-      | 'POSTHOG_HOST'
-      | 'PREVIEW_EMAIL_DELIVERY_DISABLED'
-      | 'PREVIEW_EMAIL_ALLOWED_RECIPIENTS'
-    > = requiredBackendEnv satisfies CheckedKeys<typeof requiredBackendEnv, BackendEnv>
+    Pick<BackendEnv, 'EMAIL_FROM_NAME' | 'POSTHOG_HOST' | 'PREVIEW_EMAIL_DELIVERY_DISABLED'> =
+    requiredBackendEnv satisfies CheckedKeys<typeof requiredBackendEnv, BackendEnv>
 
   if (senderName !== undefined) {
     backendEnv.EMAIL_FROM_NAME = senderName
@@ -201,13 +241,7 @@ export const alchemyBindings = <
   }
 
   if (!settings.production) {
-    const { recipients } = settings
-
-    if (recipients.length === 0) {
-      backendEnv.PREVIEW_EMAIL_DELIVERY_DISABLED = 'true'
-    } else {
-      backendEnv.PREVIEW_EMAIL_ALLOWED_RECIPIENTS = Array.join(recipients, ',')
-    }
+    backendEnv.PREVIEW_EMAIL_DELIVERY_DISABLED = 'true'
   }
 
   // Convex deployment URLs are available after declaring the backend.
