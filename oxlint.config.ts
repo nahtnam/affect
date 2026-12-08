@@ -39,6 +39,20 @@ export default defineConfig({
   },
   overrides: [
     {
+      // The CI plan fixture runs a native subprocess with isolated inputs.
+      files: ['tests/alchemy-ci-apply.test.ts'],
+      rules: {
+        'effecttsgo/node-builtin-import': 'off',
+      },
+    },
+    {
+      // The CI entry owns its short-lived Alchemy layer.
+      files: ['scripts/alchemy-ci-apply.ts'],
+      rules: {
+        'effecttsgo/strict-effect-provide': 'off',
+      },
+    },
+    {
       // The local launcher filters the process environment and polls its child sequentially.
       files: ['scripts/local.ts'],
       rules: {

@@ -39,21 +39,33 @@ jobs:
         os: ${{ fromJSON(github.repository == 'nahtnam/affect' && '["ubuntu-latest","macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    env:
+      MISE_NO_ENV: '1'
     steps:
       - uses: actions/checkout@v4
-      - run: bash scripts/setup.sh
+      - uses: jdx/mise-action@9149ea85001c7435d5a66bb127d6a1b6227cb0a5
+        with:
+          version: 2026.11.1
+      - run: mise trust mise.toml
+      - run: mise install
+      - run: bun install --frozen-lockfile
+      - name: Seed a fresh checkout with an unrelated deployment selected in dotenv
+        run: |
+          printf '%s\n' 'CONVEX_DEPLOYMENT=prod:unrelated-example' > .env.local
+          bun run local:seed
+          test ! -e .setup.local/anonymous/runtime.json
       - shell: bash
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == Linux && -z "${OFFLINE:-}" ]]; then
             exec sudo unshare --net bash -ec '
               ip link set lo up
-              exec sudo -H -u "$SUDO_USER" env RUNNER_OS=Linux RUNNER_TEMP="$2" OFFLINE=1 bash "$1"
-            ' _ "$0" "$RUNNER_TEMP"
+              exec sudo -H -u "$SUDO_USER" env RUNNER_OS=Linux RUNNER_TEMP="$2" PATH="$3" OFFLINE=1 bash "$1"
+            ' _ "$0" "$RUNNER_TEMP" "$PATH"
           fi
-          local_app() { bash scripts/mise.sh exec -- bun --no-env-file run "local:$@"; }
+          local_app() { bun run "local:$@"; }
           trap 'local_app stop' EXIT
-          bash scripts/mise.sh exec -- bun run dev >"$RUNNER_TEMP/dev.log" 2>&1 &
+          bun run dev >"$RUNNER_TEMP/dev.log" 2>&1 &
           dev_pid=$!
           for i in {1..240}; do
             line=$(grep '^URL=' "$RUNNER_TEMP/dev.log" | tail -1) || true
@@ -65,7 +77,6 @@ jobs:
           [[ "$line" == URL=http://*.localhost:* ]]
           curl --fail --silent --show-error "${line#URL=}" -o "$RUNNER_TEMP/page"
           grep -q '>Affect</h1>' "$RUNNER_TEMP/page"
-          local_app seed
           [[ "$(local_app count)" == 1 ]]
           local_app seed
           [[ "$(local_app count)" == 1 ]]
@@ -87,7 +98,8 @@ jobs:
           crash_cli
           local_app stop
           assert_stopped
-          if local_app seed; then exit 1; fi
+          local_app seed
+          [[ ! -e .setup.local/anonymous/runtime.json ]]
           local_app start
           [[ "$(local_app count)" == 1 ]]
           crash_cli

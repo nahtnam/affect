@@ -55,7 +55,8 @@ export const readSessionToken = Effect.fn('Auth.readSessionToken')(function* rea
       'x-better-auth-forwarded-host': origin.host,
       'x-better-auth-forwarded-proto': String.slice(0, -1)(origin.protocol),
     },
-    redirect: 'error',
+    // Workers supports manual redirects. Only the expected status codes below can authorize.
+    redirect: 'manual',
     signal: deadline,
   } satisfies RequestInit
 

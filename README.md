@@ -13,7 +13,46 @@ Page routes live under `apps/web/src/routes`. The pathless layouts group `/app` 
 
 ## Setup
 
-Hosted initialization has an explicit entry point:
+### Deploy a private app with GitHub Actions
+
+Run deployment from the app repository itself. A successful check on a push to `main` deploys production. A checked same-repository PR from a trusted writer can get an automatic, Access-protected preview. Forks, outsiders and bots get checks without deployment credentials. GitHub events start the workflow without a trigger token.
+
+**Once per eligible organization**, grant these Actions settings to the app repositories whose writers you trust. On a personal repository or a private repository in a GitHub Free organization, set the same names as repository settings. GitHub Free private repositories cannot read organization secrets or variables. [GitHub Actions secrets](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)
+
+| Actions settings       | What to set                                                                                                                                                                                                             |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Variable               | `CLOUDFLARE_ACCOUNT_ID`                                                                                                                                                                                                 |
+| Shared deploy secrets  | `CLOUDFLARE_API_TOKEN` for Workers, state, zone reads, DNS, Email Sending setup and Access. Its scope must cover each active zone used by the apps. `CONVEX_ACCESS_TOKEN` selects the Convex team.                      |
+| Production-only inputs | `AFFECT_EMAIL_TOKEN` grants Email Sending Write on the deployment account. `AFFECT_GITHUB_ADMIN_TOKEN` has repository Administration read and write on the selected app repositories for merge and Patchworks settings. |
+| Preview prerequisites  | Set up the account's workers.dev namespace. Enable the Cloudflare account identity provider or set the `AFFECT_ACCESS_EMAILS` secret to an allowlist for an existing PIN identity provider.                             |
+
+One Cloudflare account and one Convex team can serve both stages. The stack assigns a distinct Worker, Convex project and Access policy to each PR. Closing a PR leaves those resources in place. Production provisions a separate email sender and previews disable app email delivery. The shipped preview job passes the shared provider tokens and excludes the production email, GitHub administration and application secrets. Those shared tokens can still reach production resources in that account and team.
+
+**Trust boundary.** Anyone who can edit workflows in a selected repository can reference every organization or repository Actions secret available to it. A branch condition filters the shipped jobs. It cannot restrict a hostile workflow author. Enable this deployment only for trusted writers and keep fork secret access disabled. With untrusted writers, keep deploy secrets out of the repository and run checks only. [GitHub Actions secure use](https://docs.github.com/en/actions/reference/security/secure-use)
+
+**Per app**, set `appName` and `appDomain` in `app-config.ts`. Choose an unused hostname in an active zone in the shared Cloudflare account. Alchemy resolves the most specific visible zone for that hostname and reads the account's workers.dev namespace for previews. Commit on `main`, then create the private repository using the app name's slug:
+
+```sh
+gh repo create OWNER/app-slug --private --source=. --remote=origin --push
+```
+
+For an existing private app repository, use `git push -u origin main`. Keep `main` as the default branch and use a GitHub login that can push workflow files. GitHub installs app dependencies. The production job configures squash-only merges, disables Issues, Projects and Wiki, and allows Actions to create and approve Patchworks PRs without changing the default workflow token permission. Organization policy still applies. [GitHub CLI repository creation](https://cli.github.com/manual/gh_repo_create)
+
+Patchworks updates that change workflow files need a credential with workflow write access. A push made by `GITHUB_TOKEN` does not trigger the production workflow. [GitHub Actions workflow triggers](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
+
+Optional stage values can be added to repository Actions secrets `AFFECT_PRODUCTION_APP_SECRETS` and `AFFECT_PREVIEW_APP_SECRETS` as JSON objects keyed by `APP_…` names. Declare each key's consumers and stages in `.affect/env.json`. For example:
+
+```json
+{
+  "APP_SERVICE_KEY": { "consumers": ["convex", "worker"], "stages": ["production"] }
+}
+```
+
+The deploy validates declared names and routes each value to its listed server runtimes. For Convex, also declare the matching variable in its native environment schema. A new app needs neither optional secret. Rerun the checked deploy after rotation. The Alchemy apply gate stops when a plan requires adoption, replacement or removal. If an older stack already owns the app resources, inspect its state before migrating.
+
+### Encrypted hosted profiles
+
+The Affect CLI remains available for existing encrypted development profiles and Vercel workflows. Initialize those profiles explicitly:
 
 ```sh
 bash scripts/setup.sh --hosted --team 11 --project 22 \
@@ -114,11 +153,11 @@ A Convex watcher or command may affect remote state. Before running one, resolve
 - `MISE_NO_ENV=1 bash scripts/mise.sh exec -- bunx --no-install affect env sync-dev` reads the development profile directly, verifies its development-scoped key against deployment identity and canonical `VITE_CONVEX_URL` / `VITE_CONVEX_SITE_URL` values, then writes only present settings declared by `convex/env.config.ts`. Provide the matching development `DOTENV_PRIVATE_KEY`. This is a remote environment mutation, not a code deployment: resolve and authorize the exact team, project and development deployment separately. Never run it automatically at app startup.
 - `bash scripts/mise.sh exec -- bunx --no-install affect deploy` requires `VERCEL_ENV=preview` or `production`, the matching encrypted profile and key, and `VERCEL_GIT_COMMIT_REF` for preview. During the native Convex deploy callback, the CLI writes declared settings before the TanStack build and final backend push. Settings can change even if the build fails. The command may push Convex functions, schema and indexes; it does not publish frontend assets. Resolve and authorize the exact target separately. Do not use it as local setup or add `NEXT_PUBLIC_*` aliases.
 
-There is no repository deploy script or selected frontend host. Optional host configuration during explicit hosted initialization is separate from frontend publication and backend deployment.
+Optional host configuration during explicit hosted initialization is separate from frontend publication and backend deployment.
 
 ## Backend and frontend deployment
 
-No root deploy script or reusable provider target is configured in the checked-in workspace. An isolated hosted development deployment was used for owner-reported checks, but its current state is not reverified here. No deployment authorization is implied. Do not run deployment commands as local setup.
+An isolated hosted development deployment was used for owner-reported checks, but its current state is not reverified here. No deployment authorization is implied. Do not run deployment commands as local setup.
 
 The native Convex pattern `bunx --no-install convex deploy --cmd 'bun run build'` runs the web build as part of a backend deployment. The pinned Convex CLI detects Vite/TanStack from the root manifest and supplies both `VITE_CONVEX_URL` and `VITE_CONVEX_SITE_URL` to the build command; this behavior was confirmed by installed-source inspection, not by running a deploy. The command can push Convex functions, schema and indexes to the selected deployment; it does not publish frontend assets to a hosting provider. Target resolution can select the project's default production deployment when `CONVEX_DEPLOYMENT` is set. Before any use, resolve the exact account/team, project, deployment and environment, then confirm the task authorizes that write. This documented native pattern is not a configured script or approved deployment plan.
 
@@ -157,20 +196,22 @@ The combined integration guide is a starting point. This project additionally re
 
 ## Run locally without secrets
 
-Run `bash scripts/setup.sh --local` once per checkout while online. From any fresh shell in
-that checkout, run `bun run dev`, or use the explicit background commands:
+Use an installed [Mise](https://mise.jdx.dev/installing-mise.html) from the checkout root:
 
 ```sh
-local_app() { bash scripts/mise.sh exec -- bun --no-env-file run "local:$@"; }
-local_app start --seed   # prints URL=<origin> when ready
-local_app seed           # safe to repeat; customize convex/seed.ts
-local_app code           # gets a fresh Better Auth code for demo@example.test
+mise trust mise.toml
+mise install
+bun install --frozen-lockfile
+bun run local:seed  # optional demo data, safe to repeat
+bun run dev
 ```
+
+Use `mise exec -- bun …` for each Bun command if Mise is not activated in the current shell. First use downloads the pinned anonymous Convex backend. The only app-specific launcher here selects the checkout's anonymous target, excludes hosted credentials, and keeps the backend and browser origin isolated across checkouts.
 
 Open the printed URL. In that page’s browser console run the following and enter
 the code at the prompt. Browser automation can run the same fetch in page context
-with the code supplied as an argument. The local command uses the internal email
-capture action. Better Auth verifies the OTP and sets the browser session cookie.
+with the code supplied as an argument. Run `bun run local:code` in another shell for the captured demo code. The local
+command uses the internal email capture action. Better Auth verifies the OTP and sets the browser session cookie.
 
 ```js
 const response = await fetch('/api/auth/sign-in/email-otp', {
@@ -181,17 +222,14 @@ const response = await fetch('/api/auth/sign-in/email-otp', {
 if (response.ok) location.assign('/app')
 ```
 
-`local_app stop` preserves data. `local_app reset` stops the instance and
-erases its local application data. Run `local_app start` without `--seed` for an
-empty app after reset. Each checkout has its own ports and state in `.setup.local/`.
+`bun run local:stop` preserves data. `bun run local:reset` stops the instance and
+erases its local application data. Run `bun run dev` for an empty app after reset. Each checkout has its own ports and state in `.setup.local/`.
 
 Convex [anonymous mode](https://docs.convex.dev/cli/agent-mode) downloads the backend and
 stores its database in the CLI project's `.convex/local/default/`. Affect keeps that project
 under `.setup.local/anonymous/` so an existing hosted profile cannot select the target.
-Setup downloads the CLI-selected backend and dashboard into the toolchain’s writable XDG cache, shared
-across checkouts. If the toolchain falls back to checkout storage, the backend uses an
-owner-only cache in the system temporary directory. Start, seed, and reset work offline.
-Reset keeps the checkout’s CLI identity so Convex can reopen an empty database offline.
+First use downloads the CLI-selected backend. Later runs can reuse its cached binary
+offline. Reset keeps the checkout’s CLI identity so Convex can reopen an empty database offline.
 Vite inherits the URLs selected by Convex. The launcher chooses a free web port and gives
 each checkout a distinct localhost hostname to isolate browser cookies. It pipes local settings
 through [convex env set](https://docs.convex.dev/cli/reference/env) and starts Vite with
