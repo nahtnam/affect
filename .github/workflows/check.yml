@@ -106,9 +106,6 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CONVEX_ACCESS_TOKEN: ${{ secrets.CONVEX_ACCESS_TOKEN }}
-          AFFECT_CONVEX_TEAM_ID: ${{ vars.AFFECT_CONVEX_TEAM_ID }}
-          AFFECT_CLOUDFLARE_ZONE: ${{ vars.AFFECT_CLOUDFLARE_ZONE }}
-          AFFECT_CLOUDFLARE_ZONE_ID: ${{ vars.AFFECT_CLOUDFLARE_ZONE_ID }}
           AFFECT_APP_SECRETS: ${{ secrets.AFFECT_PRODUCTION_APP_SECRETS }}
           AFFECT_EMAIL_TOKEN: ${{ secrets.AFFECT_EMAIL_TOKEN }}
           AFFECT_EMAIL_FROM_NAME: ${{ vars.AFFECT_EMAIL_FROM_NAME }}
@@ -124,11 +121,10 @@ jobs:
       github.event.repository.default_branch == 'main' &&
       github.event.pull_request.base.repo.id == github.event.repository.id &&
       github.event.pull_request.head.repo.id == github.event.repository.id &&
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association) &&
       github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User' &&
       !endsWith(github.event.pull_request.user.login, '[bot]') && !endsWith(github.actor, '[bot]') &&
       !endsWith(github.triggering_actor, '[bot]') &&
-      vars.CLOUDFLARE_ACCOUNT_ID != '' && vars.AFFECT_WORKERS_SUBDOMAIN != ''
+      vars.CLOUDFLARE_ACCOUNT_ID != ''
     runs-on: ubuntu-latest
     timeout-minutes: 55
     permissions:
@@ -159,14 +155,14 @@ jobs:
           fi
           repo="repos/$GITHUB_REPOSITORY"
           pull=$(gh api "$repo/pulls/$PULL_REQUEST")
+          # A base push can regenerate the merge ref while the checked PR head stays current.
           if ! jq -e --argjson number "$PULL_REQUEST" --arg repo "$GITHUB_REPOSITORY_ID" \
-            --arg head "$HEAD_SHA" --arg merge "$MERGE_SHA" --arg author "$PR_AUTHOR" '
+            --arg head "$HEAD_SHA" --arg author "$PR_AUTHOR" '
             .number == $number and .state == "open" and .base.ref == "main" and
             (.base.repo.id | tostring) == $repo and (.head.repo.id | tostring) == $repo and
             .base.repo.private == true and .base.repo.fork == false and .base.repo.default_branch == "main" and
-            .head.sha == $head and .merge_commit_sha == $merge and .user.type == "User" and
-            (.user.login | ascii_downcase) == ($author | ascii_downcase) and
-            (.author_association == "OWNER" or .author_association == "MEMBER" or .author_association == "COLLABORATOR")
+            .head.sha == $head and .user.type == "User" and
+            (.user.login | ascii_downcase) == ($author | ascii_downcase)
           ' <<< "$pull" > /dev/null; then
             echo 'Skipping preview because the checked pull request is no longer current or eligible.'
             exit 0
@@ -210,8 +206,6 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CONVEX_ACCESS_TOKEN: ${{ secrets.CONVEX_ACCESS_TOKEN }}
-          AFFECT_CONVEX_TEAM_ID: ${{ vars.AFFECT_CONVEX_TEAM_ID }}
-          AFFECT_WORKERS_SUBDOMAIN: ${{ vars.AFFECT_WORKERS_SUBDOMAIN }}
           AFFECT_PREVIEW_EMAILS: ${{ secrets.AFFECT_ACCESS_EMAILS }}
           AFFECT_APP_SECRETS: ${{ secrets.AFFECT_PREVIEW_APP_SECRETS }}
           AFFECT_POSTHOG_HOST: ${{ vars.AFFECT_PREVIEW_POSTHOG_HOST }}

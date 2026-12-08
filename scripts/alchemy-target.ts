@@ -1,4 +1,4 @@
-import { Array, Schema, String, pipe } from 'effect'
+import { Array, Effect, Option, Schema, String, pipe } from 'effect'
 
 import { appName } from '../app-config'
 import { isPreviewEmailAddress } from '../convex/lib/previewEmailAddress'
@@ -9,11 +9,11 @@ const slug = Schema.String.check(
   Schema.makeFilter((value) => !/-pr-[0-9]+$/u.test(value)),
 )
 
-const zone = Schema.String.check(
+const hostname = Schema.String.check(
   Schema.isPattern(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u),
+  Schema.isMaxLength(253),
 )
 
-const dnsLabel = Schema.String.check(Schema.isPattern(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/iu))
 const cloudflareId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/u))
 const numericId = Schema.String.check(Schema.isPattern(/^[1-9]\d*$/u))
 const actionStage = Schema.String.check(Schema.isPattern(/^(?:prod|pr-[1-9][0-9]{0,8})$/u))
@@ -23,11 +23,100 @@ const repositoryTarget = Schema.Struct({
   owner: Schema.String.check(Schema.isPattern(/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/iu)),
   repositoryId: numericId,
   accountId: cloudflareId,
-  teamId: numericId,
   stage: actionStage,
 })
 
-const mailZone = Schema.Struct({ zone, zoneId: cloudflareId })
+type CloudflareResponse = { status: number; body: unknown }
+
+const activeZones = Schema.Struct({
+  success: Schema.Literal(true),
+  result: Schema.Array(
+    Schema.Struct({
+      id: cloudflareId,
+      name: hostname,
+      status: Schema.Literal('active'),
+      account: Schema.Struct({ id: cloudflareId }),
+    }),
+  ),
+  result_info: Schema.Struct({ total_count: Schema.Int }),
+})
+
+export const findActiveZoneId = Effect.fnUntraced(function* resolveActiveZone<E, R>({
+  domain,
+  accountId,
+  readCloudflare,
+}: {
+  domain: string
+  accountId: string
+  readCloudflare: (path: string) => Effect.Effect<CloudflareResponse, E, R>
+}) {
+  const labels = String.split(domain, '.')
+
+  for (const index of labels.slice(0, -1).keys()) {
+    const name = Array.join(labels.slice(index), '.')
+
+    const { status, body } = yield* readCloudflare(
+      `zones?name=${name}&status=active&account.id=${accountId}&match=all`,
+    )
+
+    const zones = Schema.decodeUnknownOption(activeZones)(body)
+
+    if (status !== 200 || Option.isNone(zones)) {
+      return yield* Effect.die(new Error('Cloudflare could not verify the active DNS zone.'))
+    }
+
+    const {
+      result,
+      result_info: { total_count: count },
+    } = zones.value
+
+    if (result.length === 0 && count === 0) {
+      continue
+    }
+
+    const [zone] = result
+
+    if (
+      count !== 1 ||
+      result.length !== 1 ||
+      zone?.name !== name ||
+      zone.account.id !== accountId
+    ) {
+      return yield* Effect.die(
+        new Error('Cloudflare returned an ambiguous or mismatched DNS zone.'),
+      )
+    }
+
+    return zone.id
+  }
+
+  return yield* Effect.die(
+    new Error('Set appDomain to a hostname in an active zone visible to the Cloudflare token.'),
+  )
+})
+
+const workersSubdomain = Schema.Struct({
+  success: Schema.Literal(true),
+  result: Schema.Struct({
+    subdomain: Schema.String.check(Schema.isPattern(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u)),
+  }),
+})
+
+export const previewHostname = ({
+  worker,
+  response: { status, body },
+}: {
+  worker: string
+  response: CloudflareResponse
+}) => {
+  const observed = Schema.decodeUnknownOption(workersSubdomain)(body)
+
+  if (status !== 200 || Option.isNone(observed)) {
+    throw new Error('Cloudflare did not confirm an active workers.dev namespace for the account.')
+  }
+
+  return `${worker}.${observed.value.result.subdomain}.workers.dev`
+}
 
 const previewAccess = (input: string | undefined) => {
   if (input === undefined || input === '') {
@@ -57,7 +146,6 @@ export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain:
     owner: env['GITHUB_REPOSITORY_OWNER'],
     repositoryId: env['GITHUB_REPOSITORY_ID'],
     accountId: env['CLOUDFLARE_ACCOUNT_ID'],
-    teamId: env['AFFECT_CONVEX_TEAM_ID'],
     stage: env['ALCHEMY_STAGE'],
   })
 
@@ -73,54 +161,27 @@ export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain:
   }
 
   if (target.stage === 'prod') {
-    const configured = Schema.decodeUnknownOption(mailZone)({
-      zone: env['AFFECT_CLOUDFLARE_ZONE'],
-      zoneId: env['AFFECT_CLOUDFLARE_ZONE_ID'],
-    })
+    const mailDomain = `mail.${domain}`
 
-    if (configured._tag === 'None') {
-      throw new Error('Production requires AFFECT_CLOUDFLARE_ZONE and AFFECT_CLOUDFLARE_ZONE_ID.')
-    }
-
-    const routing = { kind: 'custom' as const, ...configured.value }
-
-    if (
-      !Schema.is(zone)(domain) ||
-      (domain !== routing.zone && !String.endsWith(`.${routing.zone}`)(domain))
-    ) {
-      throw new Error('Set appDomain to a hostname within the configured production zone.')
+    if (!Schema.is(hostname)(domain) || !Schema.is(hostname)(mailDomain)) {
+      throw new Error('Set appDomain to a hostname without a scheme or path.')
     }
 
     return {
       ...target,
       repository,
       production: true as const,
-      routing,
       worker: project,
       hostname: domain,
-      origin: `https://${domain}`,
-      mailDomain: `mail.${domain}`,
+      mailDomain,
     }
   }
-
-  const previewSubdomain = env['AFFECT_WORKERS_SUBDOMAIN']
-
-  if (!Schema.is(dnsLabel)(previewSubdomain)) {
-    throw new Error('AFFECT_WORKERS_SUBDOMAIN must be a single DNS label.')
-  }
-
-  const subdomain = String.toLowerCase(previewSubdomain)
-  const worker = `${project}-${target.stage}`
-  const hostname = `${worker}.${subdomain}.workers.dev`
 
   return {
     ...target,
     repository,
     production: false as const,
-    routing: { kind: 'workers.dev' as const, subdomain },
-    worker,
-    hostname,
-    origin: `https://${hostname}`,
+    worker: `${project}-${target.stage}`,
     previewAccess: previewAccess(env['AFFECT_PREVIEW_EMAILS']),
   }
 }
@@ -132,7 +193,7 @@ export const workerIngressIssue = ({
   workersDev,
   domains,
 }: {
-  target: ReturnType<typeof actionsTarget>
+  target: { production: boolean; hostname: string }
   workersDev: { enabled: boolean; previews_enabled: boolean }
   domains: readonly WorkerDomain[]
 }) => {

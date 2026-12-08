@@ -21,22 +21,24 @@ Run deployment from the app repository itself. A successful check on a push to `
 
 | Actions settings       | What to set                                                                                                                                                                                                             |
 | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Variables              | `CLOUDFLARE_ACCOUNT_ID`, `AFFECT_CONVEX_TEAM_ID`, `AFFECT_CLOUDFLARE_ZONE`, `AFFECT_CLOUDFLARE_ZONE_ID`                                                                                                                 |
-| Shared deploy secrets  | `CLOUDFLARE_API_TOKEN` for Workers, state, the selected DNS zone, Email Sending setup and Access if enabled. `CONVEX_ACCESS_TOKEN` is the matching team token.                                                          |
+| Variable               | `CLOUDFLARE_ACCOUNT_ID`                                                                                                                                                                                                 |
+| Shared deploy secrets  | `CLOUDFLARE_API_TOKEN` for Workers, state, zone reads, DNS, Email Sending setup and Access. Its scope must cover each active zone used by the apps. `CONVEX_ACCESS_TOKEN` selects the Convex team.                      |
 | Production-only inputs | `AFFECT_EMAIL_TOKEN` grants Email Sending Write on the deployment account. `AFFECT_GITHUB_ADMIN_TOKEN` has repository Administration read and write on the selected app repositories for merge and Patchworks settings. |
-| Optional previews      | Set `AFFECT_WORKERS_SUBDOMAIN` to the account's workers.dev namespace. Set the `AFFECT_ACCESS_EMAILS` secret for an existing PIN identity provider, or enable the Cloudflare account identity provider.                 |
+| Preview prerequisites  | Set up the account's workers.dev namespace. Enable the Cloudflare account identity provider or set the `AFFECT_ACCESS_EMAILS` secret to an allowlist for an existing PIN identity provider.                             |
 
-One Cloudflare account and one Convex team can serve both stages. The stack assigns a distinct Worker, Convex project and Access policy to each PR. Production provisions a separate email sender and previews disable app email delivery. The shipped preview job passes the shared provider tokens and excludes the production email, GitHub administration and application secrets. Those shared tokens can still reach production resources in that account and team.
+One Cloudflare account and one Convex team can serve both stages. The stack assigns a distinct Worker, Convex project and Access policy to each PR. Closing a PR leaves those resources in place. Production provisions a separate email sender and previews disable app email delivery. The shipped preview job passes the shared provider tokens and excludes the production email, GitHub administration and application secrets. Those shared tokens can still reach production resources in that account and team.
 
 **Trust boundary.** Anyone who can edit workflows in a selected repository can reference every organization or repository Actions secret available to it. A branch condition filters the shipped jobs. It cannot restrict a hostile workflow author. Enable this deployment only for trusted writers and keep fork secret access disabled. With untrusted writers, keep deploy secrets out of the repository and run checks only. [GitHub Actions secure use](https://docs.github.com/en/actions/reference/security/secure-use)
 
-**Per app**, set `appName` and `appDomain` in `app-config.ts`. Choose an unused hostname in the configured zone. Commit on `main`, then create the private repository using the app name's slug:
+**Per app**, set `appName` and `appDomain` in `app-config.ts`. Choose an unused hostname in an active zone in the shared Cloudflare account. Alchemy resolves the most specific visible zone for that hostname and reads the account's workers.dev namespace for previews. Commit on `main`, then create the private repository using the app name's slug:
 
 ```sh
 gh repo create OWNER/app-slug --private --source=. --remote=origin --push
 ```
 
 For an existing private app repository, use `git push -u origin main`. Keep `main` as the default branch and use a GitHub login that can push workflow files. GitHub installs app dependencies. The production job configures squash-only merges, disables Issues, Projects and Wiki, and allows Actions to create and approve Patchworks PRs without changing the default workflow token permission. Organization policy still applies. [GitHub CLI repository creation](https://cli.github.com/manual/gh_repo_create)
+
+Patchworks updates that change workflow files need a credential with workflow write access. A push made by `GITHUB_TOKEN` does not trigger the production workflow. [GitHub Actions workflow triggers](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
 
 Optional stage values can be added to repository Actions secrets `AFFECT_PRODUCTION_APP_SECRETS` and `AFFECT_PREVIEW_APP_SECRETS` as JSON objects keyed by `APP_…` names. Declare each key's consumers and stages in `.affect/env.json`. For example:
 
