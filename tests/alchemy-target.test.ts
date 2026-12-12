@@ -1,8 +1,9 @@
-import { Array, Effect, String, pipe } from 'effect'
+import { Array, Effect, Schema, String, pipe } from 'effect'
 import { describe, expect, it, vi } from 'vitest'
 import { appName } from '../app-config'
 import {
   actionsTarget,
+  checkedRequest,
   findActiveZoneId,
   previewHostname,
   workerIngressIssue,
@@ -61,6 +62,46 @@ describe(actionsTarget, () => {
     expect(() => target({ ...production, GITHUB_REPOSITORY: 'example-org/other' }, domain)).toThrow(
       'app name slug',
     )
+  })
+
+  it('matches the canonical GitHub repository casing in the checked event', () => {
+    const repository = `Example-Org/${String.toUpperCase(project)}`
+
+    const env = {
+      ...production,
+      GITHUB_REPOSITORY: repository,
+      GITHUB_REPOSITORY_OWNER: 'Example-Org',
+      GITHUB_ACTIONS: 'true',
+      CI: 'true',
+      GITHUB_EVENT_NAME: 'push',
+      GITHUB_REF: 'refs/heads/main',
+      GITHUB_SHA: String.repeat(40)('a'),
+    }
+
+    const planned = target(env)
+
+    const event = Schema.encodeSync(Schema.fromJsonString(Schema.Json))({
+      ref: env.GITHUB_REF,
+      after: env.GITHUB_SHA,
+      deleted: false,
+      repository: {
+        id: 612,
+        full_name: repository,
+        default_branch: 'main',
+        private: true,
+        fork: false,
+      },
+    })
+
+    expect(planned).toMatchObject({ repository, project })
+    expect(
+      checkedRequest({
+        target: planned,
+        env,
+        args: ['deploy', '--no-input', '--yes', '--env-file', '/dev/null', '--stage', 'prod'],
+        event,
+      }),
+    ).toStrictEqual({ close: false })
   })
 
   it.each([

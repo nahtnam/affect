@@ -163,9 +163,12 @@ export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain:
   }
 
   const target = parsed.value
-  const repository = `${target.owner}/${project}`
+  const repository = env['GITHUB_REPOSITORY']
 
-  if (String.toLowerCase(env['GITHUB_REPOSITORY'] ?? '') !== String.toLowerCase(repository)) {
+  if (
+    repository === undefined ||
+    String.toLowerCase(repository) !== `${String.toLowerCase(target.owner)}/${project}`
+  ) {
     throw new Error('The app name slug must match this GitHub repository.')
   }
 

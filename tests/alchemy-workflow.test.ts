@@ -100,4 +100,15 @@ describe('Alchemy workflow', () => {
       'secrets.CONVEX_ACCESS_TOKEN',
     ])
   })
+
+  it('checks trusted deployment configuration before installing or destroying a preview', () => {
+    const deploy = String.split(alchemy, /^ {2}deploy:$/mu)[1] ?? ''
+
+    expect(deploy).toMatch(
+      /\*checkout-main.*id: close.*if: inputs\.destroy.*appDomain.*\*install/su,
+    )
+    expect(deploy).toMatch(
+      /name: Destroy closed preview\s+if: steps\.close\.outputs\.configured == 'true'/u,
+    )
+  })
 })

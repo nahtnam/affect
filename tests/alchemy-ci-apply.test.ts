@@ -183,7 +183,15 @@ globalThis.fetch = async (input, init) => {
   if (path === '/workers/scripts/' + data.worker && method === 'DELETE') {
     data.workerPresent = !!data.keepWorker; persist(); return ok({id:data.worker})
   }
-  if (path === '/access/apps' && method === 'GET') return ok(data.accessPresent ? [data.app] : [])
+  if (path === '/access/apps' && method === 'GET') {
+    const page = Number(url.searchParams.get('page') ?? 1)
+    const per_page = Number(url.searchParams.get('per_page') ?? 1000)
+    const apps = data.accessApps ?? (data.accessPresent ? [data.app] : [])
+    const result = apps.slice((page - 1) * per_page, page * per_page)
+    const result_info = {page,per_page,count:result.length,total_count:apps.length,total_pages:Math.ceil(apps.length / per_page)}
+    if (page === 2 && data.denyPage) return denied()
+    return Response.json({success:true,errors:[],result,result_info:page === 2 ? {...result_info,...data.pageInfo} : result_info})
+  }
   if (path === '/access/apps' && method === 'POST' || path === '/access/apps/' + data.app.id && method === 'PUT') {
     if (data.denyCreate) return Response.json({success:false,errors:[{code:9001,message:'invalid input'}]},{status:400})
     data.app = {...data.app,...await req.json()}
@@ -462,6 +470,25 @@ const interrupted = (mode: 'production' | 'preview', fail: string) => {
   return { test, rows, stage, settings }
 }
 
+const interruptedAccess = () => {
+  const test = fixture({
+    workerPresent: false,
+    backendPresent: false,
+    accessPresent: false,
+    denyCreate: true,
+    'pr-12': {},
+  })
+
+  const first = test.run('preview')
+  expect([first.status, Array.contains('POST /access/apps')(first.changes)]).toStrictEqual([
+    1,
+    true,
+  ])
+  expect(test.data()['pr-12']).toMatchObject({ PreviewAccess: { status: 'creating' } })
+
+  return test
+}
+
 describe('Alchemy native lifecycle', () => {
   afterEach(() => {
     for (const root of instances.splice(0)) {
@@ -470,7 +497,7 @@ describe('Alchemy native lifecycle', () => {
   })
 
   it('closes the exact stage through native deletes', () => {
-    const result = fixture().run()
+    const result = fixture({ app: { ...app, destinations: null } }).run()
     expect(result.status).toBe(0)
     expect(result.requests).toContain(accessDelete)
     expect(result.requests).toContain(convexDelete)
@@ -656,20 +683,7 @@ describe('Alchemy native lifecycle', () => {
   }, 30_000)
 
   it('keeps an interrupted Access checkpoint if only the domain matches', () => {
-    const test = fixture({
-      workerPresent: false,
-      backendPresent: false,
-      accessPresent: false,
-      denyCreate: true,
-      'pr-12': {},
-    })
-
-    const first = test.run('preview')
-    expect([first.status, Array.contains('POST /access/apps')(first.changes)]).toStrictEqual([
-      1,
-      true,
-    ])
-    expect(test.data()['pr-12']).toMatchObject({ PreviewAccess: { status: 'creating' } })
+    const test = interruptedAccess()
     test.update({ denyCreate: false, accessPresent: true })
 
     for (const mode of ['close', 'preview'] as const) {
@@ -680,6 +694,46 @@ describe('Alchemy native lifecycle', () => {
     test.update({ accessPresent: false })
     const absent = test.run()
     expect(absent.status).toBe(0)
+    expect(absent.changes).not.toContain(accessDelete)
+    expect(test.data()['pr-12']).toStrictEqual({})
+  }, 30_000)
+
+  it('requires complete, collision-free Access pages to clear an interrupted checkpoint', () => {
+    const test = interruptedAccess()
+    const secondPage = 'GET /access/apps?page=2&per_page=1000'
+
+    const firstPage = Array.makeBy(1000, (index) => ({
+      type: 'self_hosted',
+      domain: `other-${index}.example.test`,
+      destinations: null,
+    }))
+
+    const accessApps = [
+      ...firstPage,
+      { type: 'warp', domain: null },
+      {
+        type: 'infrastructure',
+        destinations: [{ type: 'private' }, { type: 'worker', uri: null }],
+      },
+    ]
+
+    for (const overrides of [
+      { accessApps: [...firstPage, { domain: 'other.test', destinations: [{ uri: domain }] }] },
+      { accessApps: [...firstPage, { type: 'warp', domain: null, destinations: [{ uri: 42 }] }] },
+      { accessApps: [...firstPage, {}] },
+      { pageInfo: { page: 1 } },
+      { pageInfo: { total_count: 1003 } },
+      { denyPage: true },
+    ]) {
+      test.update({ accessApps, pageInfo: {}, denyPage: false, ...overrides })
+      const blocked = test.run()
+      expect(blocked.requests).toContain(secondPage)
+      expect([blocked.status, blocked.changes]).toStrictEqual([1, []])
+    }
+
+    test.update({ accessApps, pageInfo: {}, denyPage: false })
+    const absent = test.run()
+    expect([absent.status, Array.contains(secondPage)(absent.requests)]).toStrictEqual([0, true])
     expect(absent.changes).not.toContain(accessDelete)
     expect(test.data()['pr-12']).toStrictEqual({})
   }, 30_000)

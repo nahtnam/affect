@@ -57,6 +57,8 @@ Configure the Cloudflare account’s workers.dev namespace and Access identity p
 
 Each eligible checked push validates inputs, reconciles repository preferences, then runs native Alchemy. All three jobs confirm the checked commit is still `main`. The workflow enables squash-only merges, disables Issues, Projects and Wiki, and allows Actions to create and approve pull requests. Only production can bootstrap or upgrade the shared state store. Roll out Alchemy versions that change its store protocol across apps sharing that store before relying on older workflows to deploy or close previews.
 
+After provisioning, keep the normalized app slug and production hostname stable. Changing either requires moving the existing resources and their deployment state. Close active previews before clearing `appDomain` to switch back to checks only.
+
 Patchworks creates the app’s pinned update workflow. Use `PATCHWORKS_TOKEN` for private template access, workflow changes, and ordinary PR-triggered CI. The `GITHUB_TOKEN` fallback cannot publish workflow changes and can require approval to run PR checks. A PAT-created update PR can qualify for an ordinary private preview when its writer meets the checks. Review Patchworks changes before merging. A push made by `GITHUB_TOKEN` does not trigger production deployment. [Patchworks release action](https://github.com/ludicroushq/patchworks/blob/v0.1.5/action.yml) · [GitHub Actions workflow triggers](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
 
 For manual updates run `bunx patchworks@0.1.5 update --report /tmp/affect-patchworks.json` in a clean app checkout. Review one template commit at a time. A conflicts report can accompany a successful exit, so review the report and reject files before committing. The released CLI and action use Git’s low-level commit command without explicitly requesting a signature. Repositories that require every commit signed need a signed update through the local review path if the generated update is unsigned.
@@ -82,6 +84,8 @@ gh secret set APP_PREVIEW_SERVICE_KEY --repo OWNER/harbor-pine
 ```
 
 Convex validators are derived automatically. The checked declaration names up to 16 secrets per stage. GitHub maps those names at the reusable workflow call, and the called runner reads the explicitly mapped inputs. A new key needs no workflow or second schema edit. Missing required values and values that fail validation stop deployment before state setup. Optional values may be omitted. To rotate, replace the named secret and start a new eligible run for each affected deployment. [Explicit secret mappings in reusable workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idsecrets)
+
+Use `appSecret('APP_SERVICE_KEY')` from `convex/env.ts` on the Convex side. In Worker server-only code, read `process.env['APP_SERVICE_KEY']` through the stack’s Node.js compatibility setting. [Cloudflare Worker secret bindings](https://developers.cloudflare.com/workers/configuration/secrets/)
 
 When migrating, move declarations out of `.affect/env.json`, remove that file and replace the old `AFFECT_PRODUCTION_APP_SECRETS` and `AFFECT_PREVIEW_APP_SECRETS` bundles with individual secrets. The legacy file or a nonempty bundle for the selected stage blocks deployment.
 
@@ -208,13 +212,13 @@ A Convex watcher or command may affect remote state. Before running one, resolve
 
 Optional host configuration during explicit hosted initialization is separate from frontend publication and backend deployment.
 
-## Backend and frontend deployment
+## Deploying existing encrypted profiles
 
 An isolated hosted development deployment was used for owner-reported checks, but its current state is not reverified here. No deployment authorization is implied. Do not run deployment commands as local setup.
 
 The native Convex pattern `bunx --no-install convex deploy --cmd 'bun run build'` runs the web build as part of a backend deployment. The pinned Convex CLI detects Vite/TanStack from the root manifest and supplies both `VITE_CONVEX_URL` and `VITE_CONVEX_SITE_URL` to the build command; this behavior was confirmed by installed-source inspection, not by running a deploy. The command can push Convex functions, schema and indexes to the selected deployment; it does not publish frontend assets to a hosting provider. Target resolution can select the project's default production deployment when `CONVEX_DEPLOYMENT` is set. Before any use, resolve the exact account/team, project, deployment and environment, then confirm the task authorizes that write. This documented native pattern is not a configured script or approved deployment plan.
 
-Affect's app consumes `VITE_CONVEX_SITE_URL` for Better Auth. Convex's installed Vite/TanStack detection supplies both public URLs to the child build. The frontend host and publish step remain undecided. During the native Convex deploy callback, Affect CLI 0.0.7 writes the selected preview/production profile's declared settings before the TanStack build and final backend push. A build failure does not roll back that environment write; backend deployment and environment configuration require exact-target authorization. The CLI does not publish frontend assets.
+Affect's app consumes `VITE_CONVEX_SITE_URL` for Better Auth. Convex's installed Vite/TanStack detection supplies both public URLs to the child build. During the native Convex deploy callback, Affect CLI 0.0.7 writes the selected preview/production profile's declared settings before the TanStack build and final backend push. A build failure does not roll back that environment write; backend deployment and environment configuration require exact-target authorization. The CLI does not publish frontend assets.
 
 For previews, the CLI resolves the frontend origin from `VERCEL_URL` or an explicit `AFFECT_PREVIEW_ORIGIN` and uses the native branch deployment’s canonical Convex URLs. It applies the same origins to backend authentication, the browser build and a temporary encrypted runtime profile using the existing preview key. Deployment/provider controls stay out of that runtime payload; the committed profile is restored after the build. Native branch deployments are created or reused without resetting data.
 

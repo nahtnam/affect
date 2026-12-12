@@ -101,7 +101,7 @@ jobs:
           bun-version: '1.4.4'
           no-cache: true
       - &install
-        if: inputs.destroy || steps.main.outputs.current == 'true' || steps.preview.outputs.current == 'true'
+        if: steps.close.outputs.configured == 'true' || steps.main.outputs.current == 'true' || steps.preview.outputs.current == 'true'
         run: bun install --frozen-lockfile --ignore-scripts --no-env-file
       - name: Validate production inputs
         if: steps.main.outputs.current == 'true'
@@ -248,13 +248,18 @@ jobs:
       - *checkout-main
       - *setup-node
       - *setup-bun
+      - name: Read preview cleanup configuration
+        id: close
+        if: inputs.destroy
+        run: |
+          bun --no-env-file -e 'import { appDomain } from "./app-config.ts"; console.log("configured=" + (appDomain !== ""))' >> "$GITHUB_OUTPUT"
       - *install
       - name: Deploy
         if: steps.main.outputs.current == 'true' || steps.preview.outputs.current == 'true'
         env: *deployment-inputs
         run: bunx --no-install alchemy deploy --no-input --yes --env-file /dev/null --stage "$ALCHEMY_STAGE"
       - name: Destroy closed preview
-        if: inputs.destroy
+        if: steps.close.outputs.configured == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}

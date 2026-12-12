@@ -2,7 +2,7 @@ import * as Cloudflare from '@alchemy.run/cloudflare'
 import { AlchemyContext, Stack } from 'alchemy'
 import { State } from 'alchemy/State'
 import type { PersistedState, ResourceState, StateService } from 'alchemy/State'
-import { Array, Effect, Layer, Option, Schema } from 'effect'
+import { Effect, Layer, Option, Schema } from 'effect'
 import { FetchHttpClient, HttpClient, HttpClientRequest } from 'effect/http'
 import type { actionsTarget } from './alchemy-target'
 
@@ -194,7 +194,9 @@ export const accessAbsent = Effect.fnUntraced(function* accessAbsent(
           type: Schema.Literal('self_hosted'),
           domain,
           destinations: Schema.optionalKey(
-            Schema.Array(Schema.Struct({ type: Schema.Literal('public'), uri: domain })),
+            Schema.NullOr(
+              Schema.Array(Schema.Struct({ type: Schema.Literal('public'), uri: domain })),
+            ),
           ),
         }),
       }),
@@ -445,6 +447,76 @@ const checkWorker = Effect.fnUntraced(function* checkWorker(row: ResourceState, 
   }
 })
 
+// A domain filter can miss a secondary destination on another application.
+const checkUnrecordedAccess = Effect.fnUntraced(function* checkUnrecordedAccess(
+  readAccount: ReadApi,
+  hostname: string,
+) {
+  const perPage = 1000
+
+  const unrelated = Schema.optionalKey(
+    Schema.NullOr(Schema.NonEmptyString.check(Schema.makeFilter((value) => value !== hostname))),
+  )
+
+  const field = Schema.optionalKey(Schema.NullOr(Schema.NonEmptyString))
+
+  const destination = Schema.Struct({ type: field, uri: unrelated }).check(
+    Schema.makeFilter((item) => Boolean(item.type ?? item.uri)),
+  )
+
+  const application = Schema.Struct({
+    id: field,
+    type: field,
+    domain: unrelated,
+    destinations: Schema.optionalKey(Schema.NullOr(Schema.Array(destination))),
+  }).check(Schema.makeFilter((item) => Boolean(item.id ?? item.type ?? item.domain)))
+
+  const decode = Schema.decodeUnknownOption(
+    Schema.Struct({
+      success: Schema.Literal(true),
+      errors: empty,
+      result_info: Schema.Struct({
+        page: Schema.Int,
+        per_page: Schema.Literal(perPage),
+        count: Schema.Int,
+        total_pages: Schema.Int,
+        total_count: Schema.Int,
+      }),
+      result: Schema.Array(application),
+    }),
+  )
+
+  let total: number | undefined
+
+  for (let page = 1; ; page += 1) {
+    const { status, body } = yield* readAccount(`access/apps?page=${page}&per_page=${perPage}`)
+    const apps = decode(body)
+
+    if (status !== 200 || Option.isNone(apps)) {
+      throw refuse()
+    }
+
+    const { result, result_info: info } = apps.value
+    total ??= info.total_count
+
+    if (
+      info.page !== page ||
+      info.total_count !== total ||
+      (total === 0
+        ? info.total_pages !== 0 && info.total_pages !== 1
+        : info.total_pages !== Math.ceil(total / perPage)) ||
+      info.count !== result.length ||
+      result.length !== Math.min(perPage, total - (page - 1) * perPage)
+    ) {
+      throw refuse()
+    }
+
+    if (page >= info.total_pages) {
+      return
+    }
+  }
+})
+
 const checkAccess = Effect.fnUntraced(function* checkAccess(row: ResourceState, info: Stage) {
   const { target, hostname, readAccount } = info
   const app = { domain: Schema.Literal(hostname), type: Schema.Literal('self_hosted') }
@@ -464,38 +536,7 @@ const checkAccess = Effect.fnUntraced(function* checkAccess(row: ResourceState, 
   )
 
   if (access === undefined) {
-    const { status, body } = yield* readAccount('access/apps')
-
-    const apps = Schema.decodeUnknownOption(
-      Schema.Struct({
-        success: Schema.Literal(true),
-        result_info: Schema.Struct({
-          total_pages: Schema.Literals([0, 1]),
-          total_count: Schema.Int,
-        }),
-        result: Schema.Array(
-          Schema.Struct({
-            domain: Schema.NonEmptyString,
-            destinations: Schema.optionalKey(
-              Schema.Array(
-                Schema.Struct({
-                  uri: Schema.NonEmptyString.check(Schema.makeFilter((uri) => uri !== hostname)),
-                }),
-              ),
-            ),
-          }),
-        ),
-      }),
-    )(body)
-
-    if (
-      status !== 200 ||
-      Option.isNone(apps) ||
-      apps.value.result.length !== apps.value.result_info.total_count ||
-      Array.some<{ domain: string }>((item) => item.domain === hostname)(apps.value.result)
-    ) {
-      throw refuse()
-    }
+    yield* checkUnrecordedAccess(readAccount, hostname)
   } else if (
     (yield* accessAbsent(readAccount, hostname, access.applicationId, access.aud)) &&
     info.verifyClosure === undefined
