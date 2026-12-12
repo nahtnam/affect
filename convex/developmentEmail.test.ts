@@ -1,6 +1,7 @@
 import { Schema, String } from 'effect'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { appName } from '../app-config'
 import {
   cloudflareFetch,
   cloudflareSuccess,
@@ -311,7 +312,7 @@ describe('private development email bridge', () => {
 
     expect(send.isInternal).toBeTruthy()
     expect(captured.email).toMatchObject({
-      subject: 'Your Affect verification code',
+      subject: `Your ${appName} verification code`,
       to: email,
     })
     expect(captured.email.text).toContain(captured.email.code)

@@ -10,7 +10,7 @@ import { lazy, Suspense, useEffect } from 'react'
 import type { ReactNode } from 'react'
 
 import { authClient, sessionDeniesAdmin } from '#/auth/client'
-import { Navbar } from '#/auth/navigation'
+import { Navbar, useNavigationIdentity } from '#/auth/navigation'
 import { safeReturnTo } from '#/auth/return-to'
 import { loadInitialNavigation } from '#/auth/viewer'
 import { RouteError } from '#/route-error'
@@ -18,6 +18,7 @@ import ConvexProvider from '#/integrations/convex/provider'
 import PostHogProvider from '#/integrations/posthog/provider'
 import type { RouterContext } from '#/router'
 
+import { appName } from '../../../../app-config'
 import appCss from '../styles.css?url'
 
 const DevelopmentDevtools =
@@ -29,9 +30,10 @@ const DevelopmentDevtools =
       })
     : null
 
-const RootDocument = ({ children }: { children: ReactNode }) => {
-  const { convexQueryClient, navigation } = Route.useRouteContext()
+const Page = ({ children }: { children: ReactNode }) => {
+  const { navigation } = Route.useRouteContext()
   const session = authClient.useSession()
+  const identity = useNavigationIdentity({ initial: navigation.initial, session })
 
   const adminRoute = useMatch({
     from: '/_with-admin',
@@ -45,7 +47,7 @@ const RootDocument = ({ children }: { children: ReactNode }) => {
     select: (match) => (match.status === 'success' ? safeReturnTo(match.search) : undefined),
   })
 
-  // A nested route can finish hydration after the navbar has received the session.
+  // A nested route can finish hydration after the browser has received the session.
   const hideAdminContent = adminRoute === true && sessionDeniesAdmin(session)
 
   const signedIn = !session.isPending && session.error === null && session.data !== null
@@ -84,6 +86,33 @@ const RootDocument = ({ children }: { children: ReactNode }) => {
   }, [])
 
   return (
+    <div className="flex min-h-dvh flex-col">
+      <a className="sr-only focus:not-sr-only focus:p-3" href="#main-content">
+        Skip to content
+      </a>
+      <Navbar identity={identity} />
+      <main
+        className={hideMain ? 'hidden' : 'flex flex-1 flex-col'}
+        hidden={hideMain}
+        id="main-content"
+        tabIndex={-1}
+      >
+        {signInUnavailable ? (
+          <div className="mx-auto w-full max-w-5xl px-6 py-16" role="alert">
+            <h1 className="text-xl font-semibold">Could not verify your session.</h1>
+          </div>
+        ) : (
+          children
+        )}
+      </main>
+    </div>
+  )
+}
+
+const RootDocument = ({ children }: { children: ReactNode }) => {
+  const { convexQueryClient } = Route.useRouteContext()
+
+  return (
     <html lang="en">
       <head>
         <HeadContent />
@@ -91,26 +120,7 @@ const RootDocument = ({ children }: { children: ReactNode }) => {
       <body>
         <ConvexProvider client={convexQueryClient.convexClient}>
           <PostHogProvider>
-            <div className="flex min-h-dvh flex-col">
-              <a className="sr-only focus:not-sr-only focus:p-3" href="#main-content">
-                Skip to content
-              </a>
-              <Navbar initial={navigation.initial} session={session} />
-              <main
-                className={hideMain ? 'hidden' : 'flex flex-1 flex-col'}
-                hidden={hideMain}
-                id="main-content"
-                tabIndex={-1}
-              >
-                {signInUnavailable ? (
-                  <div className="mx-auto w-full max-w-5xl px-6 py-16" role="alert">
-                    <h1 className="text-xl font-semibold">Could not verify your session.</h1>
-                  </div>
-                ) : (
-                  children
-                )}
-              </main>
-            </div>
+            <Page>{children}</Page>
             {DevelopmentDevtools === null ? null : (
               <ClientOnly>
                 <Suspense fallback={null}>
@@ -135,7 +145,7 @@ export const Route = createRootRouteWithContext<RouterContext>()({
     meta: [
       { charSet: 'utf-8' },
       { content: 'width=device-width, initial-scale=1', name: 'viewport' },
-      { title: 'Affect' },
+      { title: appName },
     ],
   }),
   shellComponent: RootDocument,

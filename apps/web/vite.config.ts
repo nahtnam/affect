@@ -54,7 +54,10 @@ export default defineConfig(({ command, isPreview }) => {
   })
 
   return {
-    define: { 'import.meta.env.AFFECT_PREVIEW_INBOX': String(previewInbox) },
+    define: {
+      'import.meta.env.AFFECT_LOCAL': String(keyless && !worker),
+      'import.meta.env.AFFECT_PREVIEW_INBOX': String(previewInbox),
+    },
     envDir: keyless || worker ? false : '.',
     resolve: { tsconfigPaths: true },
     server: {

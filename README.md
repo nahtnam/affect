@@ -1,6 +1,6 @@
 # Affect
 
-Affect is a product in discovery. The current public home and authenticated app are boilerplate placeholders. See PROJECT.md for confirmed decisions and open questions.
+Affect is a technical starter. [Run it locally without secrets](#run-locally-without-secrets) with the supplied defaults. Each page can use its own layout, navigation, title, copy and styles. The sample UI needs no branding setup.
 
 ## Workspace
 
@@ -15,40 +15,93 @@ Page routes live under `apps/web/src/routes`. The pathless layouts group `/app` 
 
 ### Deploy a private app with GitHub Actions
 
-Run deployment from the app repository itself. A successful check on a push to `main` deploys production. A checked same-repository PR from a trusted writer can get an automatic, Access-protected preview. Forks, outsiders and bots get checks without deployment credentials. GitHub events start the workflow without a trigger token.
+Use a private, non-fork repository with `main` as its default branch. A checked push to the current tip of `main` deploys production when `appDomain` is set. Eligible same-repository pull requests to `main` get previews after production has provisioned the shared state store and Convex project. Leave `appDomain` empty for checks only.
 
-**Once per eligible organization**, grant these Actions settings to the app repositories whose writers you trust. On a personal repository or a private repository in a GitHub Free organization, set the same names as repository settings. GitHub Free private repositories cannot read organization secrets or variables. [GitHub Actions secrets](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)
+**Trust the writers first.** Anyone who can change workflows can reference the Actions secrets available to that repository. Keep secret access for forks disabled. The shipped preview job selects only preview app secrets and excludes production email and GitHub administration credentials. Both stages use the same provider tokens, which can reach production resources in the selected Cloudflare account and Convex team. The state store also holds sensitive runtime settings. Stage selection does not isolate provider permissions. [GitHub Actions secure use](https://docs.github.com/en/actions/reference/security/secure-use)
 
-| Actions settings       | What to set                                                                                                                                                                                                             |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Variable               | `CLOUDFLARE_ACCOUNT_ID`                                                                                                                                                                                                 |
-| Shared deploy secrets  | `CLOUDFLARE_API_TOKEN` for Workers, state, zone reads, DNS, Email Sending setup and Access. Its scope must cover each active zone used by the apps. `CONVEX_ACCESS_TOKEN` selects the Convex team.                      |
-| Production-only inputs | `AFFECT_EMAIL_TOKEN` grants Email Sending Write on the deployment account. `AFFECT_GITHUB_ADMIN_TOKEN` has repository Administration read and write on the selected app repositories for merge and Patchworks settings. |
-| Preview prerequisites  | Set up the account's workers.dev namespace. Enable the Cloudflare account identity provider or set the `AFFECT_ACCESS_EMAILS` secret to an allowlist for an existing PIN identity provider.                             |
+#### Configure the organization once
 
-One Cloudflare account and one Convex team can serve both stages. The stack assigns a distinct Worker, Convex project and Access policy to each PR. Closing a PR leaves those resources in place. Production provisions a separate email sender and previews disable app email delivery. The shipped preview job passes the shared provider tokens and excludes the production email, GitHub administration and application secrets. Those shared tokens can still reach production resources in that account and team.
+Use a GitHub organization whose plan supports Actions settings in private repositories. Allow Actions to create and approve pull requests in the organization and leave the default token permissions at the intended level. New repositories inherit the pull request setting. Set the following settings once and grant access to private repositories in the trusted app organization. If the organization contains other repositories, use selected access and enroll each app explicitly. Personal repositories and private GitHub Free repositories use these same names at repository scope. [Organization Actions policy](https://docs.github.com/en/organizations/managing-organization-settings/disabling-or-limiting-github-actions-for-your-organization) · [Actions secrets and scope](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)
 
-**Trust boundary.** Anyone who can edit workflows in a selected repository can reference every organization or repository Actions secret available to it. A branch condition filters the shipped jobs. It cannot restrict a hostile workflow author. Enable this deployment only for trusted writers and keep fork secret access disabled. With untrusted writers, keep deploy secrets out of the repository and run checks only. [GitHub Actions secure use](https://docs.github.com/en/actions/reference/security/secure-use)
+| Setting                            | Purpose                                                                                                               |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Variable `CLOUDFLARE_ACCOUNT_ID`   | Select the Cloudflare account.                                                                                        |
+| Secret `CLOUDFLARE_API_TOKEN`      | Workers, state, zone reads, DNS, Email Sending setup and Access in the intended account and zones.                    |
+| Secret `CONVEX_ACCESS_TOKEN`       | Team token for the Convex project and deployments.                                                                    |
+| Secret `AFFECT_EMAIL_TOKEN`        | Production Email Sending Write on the Cloudflare account.                                                             |
+| Secret `AFFECT_GITHUB_ADMIN_TOKEN` | Fine-grained repository Administration write for the app repositories.                                                |
+| Secret `PATCHWORKS_TOKEN`          | Template Contents read, app Contents and Pull requests write, and app Workflows write when applying workflow updates. |
 
-**Per app**, set `appName` and `appDomain` in `app-config.ts`. Choose an unused hostname in an active zone in the shared Cloudflare account. Alchemy resolves the most specific visible zone for that hostname and reads the account's workers.dev namespace for previews. Commit on `main`, then create the private repository using the app name's slug:
+Repository Administration write grants broader control than the preferences applied here. Scope that token to the trusted app repositories and keep it separate from the Patchworks credential. Automatic access for future repositories requires an organization secret policy and a token scope that both include those repositories. The repository preferences job runs only after validating production inputs and runs without a checkout or build. It preserves default workflow token permissions and fails before provider deployment if the organization blocks the requested PR setting. [GitHub workflow permissions API](https://docs.github.com/en/rest/actions/permissions#set-default-workflow-permissions-for-a-repository)
+
+Configure the Cloudflare account’s workers.dev namespace and Access identity provider. To use an existing one-time PIN provider, set `AFFECT_ACCESS_EMAILS` to comma-separated full email addresses as an Actions secret. Keep app-specific settings at repository scope. Optional variables include `AFFECT_EMAIL_FROM_NAME` and `AFFECT_PRODUCTION_POSTHOG_HOST` / `AFFECT_PRODUCTION_POSTHOG_KEY` or their `AFFECT_PREVIEW_` equivalents. Use an HTTPS origin and a public project key for PostHog.
+
+#### Create, configure, then push
+
+1. From a directory with a configured Git identity and access to the template, create the app. Substitute the template URL, owner and slug throughout. To try the app before deployment, see [Run locally without secrets](#run-locally-without-secrets).
+
+   ```sh
+   bunx patchworks@0.1.5 create https://github.com/OWNER/affect harbor-pine --branch main
+   cd harbor-pine
+   gh repo create OWNER/harbor-pine --private --source=. --remote=origin
+   ```
+
+2. For deployment, set `appName` (for example, `Harbor & Pine`) and `appDomain` (for example, `desk.example.com`) in `app-config.ts`. The name identifies the deployment and supplies defaults for authentication and email. The sample pages use it for display, but your pages can replace that text or omit it. The lower-case, hyphenated name must match the repository slug, start with a letter, fit in 40 characters and avoid a trailing `-pr-<number>`. Choose an unused hostname without a scheme or path in an active zone visible to the deployment token. Production uses the most specific matching zone and provisions `auth@mail.<appDomain>`.
+3. Set any declared app-specific Actions values before the first push. Commit the configuration and push with a login allowed to write workflows. For an existing repository, verify `origin` and the default branch first.
+
+   ```sh
+   git add app-config.ts
+   git commit -S -m "Configure Harbor & Pine"
+   git push -u origin main
+   ```
+
+Each eligible checked push validates inputs, reconciles repository preferences, then runs native Alchemy. All three jobs confirm the checked commit is still `main`. The workflow enables squash-only merges, disables Issues, Projects and Wiki, and allows Actions to create and approve pull requests. Only production can bootstrap or upgrade the shared state store. Roll out Alchemy versions that change its store protocol across apps sharing that store before relying on older workflows to deploy or close previews.
+
+Patchworks creates the app’s pinned update workflow. Use `PATCHWORKS_TOKEN` for private template access, workflow changes, and ordinary PR-triggered CI. The `GITHUB_TOKEN` fallback cannot publish workflow changes and can require approval to run PR checks. A PAT-created update PR can qualify for an ordinary private preview when its writer meets the checks. Review Patchworks changes before merging. A push made by `GITHUB_TOKEN` does not trigger production deployment. [Patchworks release action](https://github.com/ludicroushq/patchworks/blob/v0.1.5/action.yml) · [GitHub Actions workflow triggers](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
+
+For manual updates run `bunx patchworks@0.1.5 update --report /tmp/affect-patchworks.json` in a clean app checkout. Review one template commit at a time. A conflicts report can accompany a successful exit, so review the report and reject files before committing. The released CLI and action use Git’s low-level commit command without explicitly requesting a signature. Repositories that require every commit signed need a signed update through the local review path if the generated update is unsigned.
+
+#### Add or rotate a server secret
+
+A new app needs no app secrets. Import `Schema` from `effect` in `app-env.ts`, add one entry inside `appEnv`, and commit that file. Choose only the consumers and stages you need.
+
+```ts
+APP_SERVICE_KEY: {
+  consumers: ['convex', 'worker'],
+  stages: ['production', 'preview'],
+  required: true,
+  schema: Schema.Trim.check(Schema.isMinLength(32)),
+},
+```
+
+Set one individual Actions secret per selected stage. The runtime key is `APP_SERVICE_KEY`.
 
 ```sh
-gh repo create OWNER/app-slug --private --source=. --remote=origin --push
+gh secret set APP_PRODUCTION_SERVICE_KEY --repo OWNER/harbor-pine
+gh secret set APP_PREVIEW_SERVICE_KEY --repo OWNER/harbor-pine
 ```
 
-For an existing private app repository, use `git push -u origin main`. Keep `main` as the default branch and use a GitHub login that can push workflow files. GitHub installs app dependencies. The production job configures squash-only merges, disables Issues, Projects and Wiki, and allows Actions to create and approve Patchworks PRs without changing the default workflow token permission. Organization policy still applies. [GitHub CLI repository creation](https://cli.github.com/manual/gh_repo_create)
+Convex validators are derived automatically. The checked declaration names up to 16 secrets per stage. GitHub maps those names at the reusable workflow call, and the called runner reads the explicitly mapped inputs. A new key needs no workflow or second schema edit. Missing required values and values that fail validation stop deployment before state setup. Optional values may be omitted. To rotate, replace the named secret and start a new eligible run for each affected deployment. [Explicit secret mappings in reusable workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idsecrets)
 
-Patchworks updates that change workflow files need a credential with workflow write access. A push made by `GITHUB_TOKEN` does not trigger the production workflow. [GitHub Actions workflow triggers](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
+When migrating, move declarations out of `.affect/env.json`, remove that file and replace the old `AFFECT_PRODUCTION_APP_SECRETS` and `AFFECT_PREVIEW_APP_SECRETS` bundles with individual secrets. The legacy file or a nonempty bundle for the selected stage blocks deployment.
 
-Optional stage values can be added to repository Actions secrets `AFFECT_PRODUCTION_APP_SECRETS` and `AFFECT_PREVIEW_APP_SECRETS` as JSON objects keyed by `APP_…` names. Declare each key's consumers and stages in `.affect/env.json`. For example:
+#### Share and retire a preview
 
-```json
-{
-  "APP_SERVICE_KEY": { "consumers": ["convex", "worker"], "stages": ["production"] }
-}
+The checked PR head, author and actor must still qualify. The workflow requires human writers in the same repository. It creates a PR Worker and named Convex preview deployment in the production-owned project. App email and OTP delivery are disabled. Cloudflare Access protects the Worker by default.
+
+To share PR 12 publicly, set its repository variable and run a fresh eligible preview deployment.
+
+```sh
+gh variable set PUBLIC_PREVIEW_PR_12 --body true --repo OWNER/harbor-pine
 ```
 
-The deploy validates declared names and routes each value to its listed server runtimes. For Convex, also declare the matching variable in its native environment schema. A new app needs neither optional secret. Rerun the checked deploy after rotation. The Alchemy apply gate stops when a plan requires adoption, replacement or removal. If an older stack already owns the app resources, inspect its state before migrating.
+To restore Access, set it to `false` and successfully redeploy that PR. Remove a closed PR's variable before reopening it if it should be private. Verify access after each change, especially following a failed run. Preview Worker HTML carries the best-effort `X-Robots-Tag: noindex` crawler hint.
+
+A delivered close or merge event for a qualifying human-authored PR runs the trusted `main` workflow, even when an app closes it. It shares the PR deployment queue, checks the live closure before planning and again before the first deletion checkpoint, and targets only that stage’s recorded Worker, Access application, Convex preview and auth secret. It keeps Access until Worker absence is confirmed. Reopening before that checkpoint blocks teardown. Reopening after successful teardown creates a new preview. If a partial teardown blocks the reopened deployment, close the PR again, wait for teardown to succeed, then reopen it. Closing can permanently remove preview data.
+
+After a failed first deploy, retry the same stage. Alchemy checks interrupted creates before resuming. Rerun a failed close job for the same closure. Without a recorded ID, cleanup requires confirmed absence or a Worker whose ownership tags and live ID match. If an Access app or Convex preview exists without a recorded ID, verify its identity and reconcile the stage manually. Do not adopt by name.
+
+A missing close event (including a suppressed automation event), a disabled workflow or a PR closed before this workflow reached `main` needs separate inspection. There is no backfill. Missing or outdated shared state requires production attention first. Unknown ownership, unrecognized state, pending replacement or a legacy per-PR project requires manual reconciliation.
 
 ### Encrypted hosted profiles
 
@@ -208,19 +261,7 @@ bun run dev
 
 Use `mise exec -- bun …` for each Bun command if Mise is not activated in the current shell. First use downloads the pinned anonymous Convex backend. The only app-specific launcher here selects the checkout's anonymous target, excludes hosted credentials, and keeps the backend and browser origin isolated across checkouts.
 
-Open the printed URL. In that page’s browser console run the following and enter
-the code at the prompt. Browser automation can run the same fetch in page context
-with the code supplied as an argument. Run `bun run local:code` in another shell for the captured demo code. The local
-command uses the internal email capture action. Better Auth verifies the OTP and sets the browser session cookie.
-
-```js
-const response = await fetch('/api/auth/sign-in/email-otp', {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({ email: 'demo@example.test', otp: prompt('Local sign-in code') }),
-})
-if (response.ok) location.assign('/app')
-```
+Open `/sign-in` at the printed URL. The sample home page also links there. From the project root in another terminal, run `bun run local:code`. Enter the six-digit code for `demo@example.test` and choose **Verify code** to open `/app`. The code stays in the terminal until you enter it. Better Auth verifies it and sets the browser session cookie.
 
 `bun run local:stop` preserves data. `bun run local:reset` stops the instance and
 erases its local application data. Run `bun run dev` for an empty app after reset. Each checkout has its own ports and state in `.setup.local/`.

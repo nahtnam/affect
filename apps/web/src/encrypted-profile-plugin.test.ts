@@ -26,6 +26,7 @@ describe('encrypted profile Vite lifecycle', () => {
 
   it('loads actual build config metadata without a CI profile or private key', async () => {
     vi.stubEnv('CI', 'true')
+    vi.stubEnv('AFFECT_LOCAL', '1')
     vi.stubEnv('VERCEL_ENV', undefined)
     vi.stubEnv('DOTENV_PRIVATE_KEY', undefined)
 
@@ -36,6 +37,7 @@ describe('encrypted profile Vite lifecycle', () => {
     )
 
     expect(result).not.toBeNull()
+    expect(result?.config.define?.['import.meta.env.AFFECT_LOCAL']).toBe('false')
     expect(result?.config.plugins).toContainEqual(
       expect.objectContaining({ name: 'affect-encrypted-profile', apply: 'build', enforce: 'pre' }),
     )

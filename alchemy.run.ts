@@ -1,22 +1,34 @@
-import { env } from 'node:process'
+import { argv, env, exit } from 'node:process'
 import { file } from 'bun'
 
 import * as Cloudflare from '@alchemy.run/cloudflare'
 import * as Convex from '@samebase/alchemy-convex'
 import * as Alchemy from 'alchemy'
+import { FetchHttpClient } from 'effect/http'
 import { map as mapOutput } from 'alchemy/Output'
-import { FetchHttpClient, HttpClient, HttpClientRequest } from 'effect/http'
-import { Array as Arr, Effect, Layer, Option, Record, Redacted, Schema } from 'effect'
+import {
+  Array as Arr,
+  ConfigProvider,
+  Effect,
+  Layer,
+  Option,
+  Record,
+  Redacted,
+  Schema,
+} from 'effect'
 
 import { appDomain } from './app-config'
 import {
-  alchemyAppBindings,
+  readAlchemyAppBindings,
   alchemyBindings,
   alchemyEmailToken,
   readAlchemyEnv,
 } from './scripts/alchemy-env'
+import { checkedState, readApi, workerAbsent } from './scripts/alchemy-ci-apply'
+import { previewProviders } from './scripts/alchemy-close'
 import {
   actionsTarget,
+  checkedRequest,
   findActiveZoneId,
   previewHostname,
   workerIngressIssue,
@@ -24,42 +36,94 @@ import {
 
 const target = actionsTarget({ env, domain: appDomain })
 
-// Unconfigured GitHub Actions expressions arrive as empty strings.
+delete env['AFFECT_PREVIEW_EMAILS']
+
+const request = checkedRequest({
+  target,
+  env,
+  args: argv.slice(2),
+  event: await file(env['GITHUB_EVENT_PATH'] ?? '').text(),
+})
+
+const token = (key: string) => {
+  const value = env[key]
+
+  if (value === undefined || value === '' || /[\s\p{Cc}]/u.test(value)) {
+    throw new Error(`Set ${key} for this deployment.`)
+  }
+
+  return value
+}
+
+// Pass credentials through provider layers so build subprocesses cannot inherit them.
+const cloudflare = token('CLOUDFLARE_API_TOKEN')
+const convex = token('CONVEX_ACCESS_TOKEN')
+
+delete env['CLOUDFLARE_API_TOKEN']
+
+delete env['CONVEX_ACCESS_TOKEN']
+
 const optionalSetting = (name: string) => (env[name] === '' ? undefined : env[name])
 
-const settings = readAlchemyEnv({
-  env: {
-    AFFECT_EMAIL_FROM_NAME: optionalSetting('AFFECT_EMAIL_FROM_NAME'),
-    AFFECT_POSTHOG_HOST: optionalSetting('AFFECT_POSTHOG_HOST'),
-    AFFECT_POSTHOG_KEY: optionalSetting('AFFECT_POSTHOG_KEY'),
-  },
-  // The Access sign-in list only grants access at Cloudflare.
-  production: target.production,
-})
+const settings = request.close
+  ? undefined
+  : readAlchemyEnv({
+      env: {
+        AFFECT_EMAIL_FROM_NAME: optionalSetting('AFFECT_EMAIL_FROM_NAME'),
+        AFFECT_POSTHOG_HOST: optionalSetting('AFFECT_POSTHOG_HOST'),
+        AFFECT_POSTHOG_KEY: optionalSetting('AFFECT_POSTHOG_KEY'),
+      },
+      production: target.production,
+    })
 
-const declarationFile = file(new URL('.affect/env.json', import.meta.url))
-
-const bindings = alchemyAppBindings({
-  declarations: (await declarationFile.exists()) ? await declarationFile.text() : undefined,
-  values: optionalSetting('AFFECT_APP_SECRETS'),
-  production: target.production,
-})
-
-const redactBindings = Record.map((value: string) => Redacted.make(value))
-
-const accessToken = env['CONVEX_ACCESS_TOKEN']
-
-if (accessToken === undefined || accessToken === '') {
-  throw new Error('A Convex team access token is required.')
-}
-
-if (optionalSetting('CLOUDFLARE_API_TOKEN') === undefined) {
-  throw new Error('A Cloudflare API token is required.')
-}
-
-const credentials = Convex.fromValues({ accessToken: Redacted.make(accessToken) })
+const bindings = request.close
+  ? undefined
+  : readAlchemyAppBindings({
+      env,
+      legacyDeclarationExists: await file(new URL('.affect/env.json', import.meta.url)).exists(),
+      production: target.production,
+    })
 
 const emailToken = target.production ? alchemyEmailToken(env) : undefined
+
+delete env['AFFECT_EMAIL_TOKEN']
+
+// Run this entry directly to validate inputs without loading state or calling providers.
+// The native Alchemy CLI imports the module to deploy or destroy the stack.
+if (import.meta.main) {
+  exit(0)
+}
+
+const readConvex = readApi({ origin: 'https://api.convex.dev/v1', token: convex })
+
+const readCloudflare = readApi({
+  origin: 'https://api.cloudflare.com/client/v4',
+  token: cloudflare,
+})
+
+const readAccount = readApi({
+  origin: `https://api.cloudflare.com/client/v4/accounts/${target.accountId}`,
+  token: cloudflare,
+})
+
+const verifyClosure = request.close
+  ? readApi({ origin: 'https://api.github.com', token: token('GH_TOKEN') })(request.path).pipe(
+      Effect.flatMap((live) =>
+        live.status === 200 && request.current(live.body)
+          ? Effect.void
+          : Effect.die(new Error('The pull request no longer matches this closure.')),
+      ),
+    )
+  : undefined
+
+delete env['GH_TOKEN']
+
+if (verifyClosure !== undefined) {
+  await Effect.runPromise(verifyClosure)
+}
+
+const publicPreview = !target.production && env['AFFECT_PREVIEW_PUBLIC'] === 'true'
+const redactBindings = Record.map((value: string) => Redacted.make(value))
 
 const managedEmail = Effect.fnUntraced(function* managedEmail(zoneId: string) {
   if (!target.production || emailToken === undefined) {
@@ -70,7 +134,7 @@ const managedEmail = Effect.fnUntraced(function* managedEmail(zoneId: string) {
     zoneId,
     name: target.mailDomain,
     previewEnabled: false,
-  }).pipe(Alchemy.RemovalPolicy.retain())
+  })
 
   return {
     sender: sender.name.pipe(mapOutput((domain) => `auth@${domain}`)),
@@ -78,83 +142,28 @@ const managedEmail = Effect.fnUntraced(function* managedEmail(zoneId: string) {
   }
 })
 
-const projectResource = Effect.gen(function* projectResource() {
-  if (!target.production) {
-    return yield* Convex.Project('PreviewProject', {
-      name: target.worker,
-      deploymentType: 'dev',
-    })
-  }
+const team = await Effect.runPromise(readConvex('token_details'))
 
-  return yield* Convex.Project('Project', { name: target.project })
-})
+const identity = Schema.decodeUnknownOption(
+  Schema.Struct({
+    type: Schema.Literal('teamToken'),
+    teamId: Schema.Int.check(Schema.isGreaterThan(0)),
+  }),
+)(team.body)
 
-const teamIdentityError = () => new Error('Convex did not confirm a team for the deployment token.')
+if (team.status !== 200 || Option.isNone(identity)) {
+  throw new Error('Convex did not confirm a team for the deployment token.')
+}
 
-const readTeamId = Effect.gen(function* readTeamId() {
-  const client = yield* HttpClient.HttpClient
-
-  const response = yield* client.execute(
-    HttpClientRequest.get('https://api.convex.dev/v1/token_details').pipe(
-      HttpClientRequest.bearerToken(accessToken),
-    ),
-  )
-
-  const body = yield* response.json
-
-  const team = Schema.decodeUnknownOption(
-    Schema.Struct({
-      type: Schema.Literal('teamToken'),
-      teamId: Schema.Int.check(Schema.isGreaterThan(0)),
-    }),
-  )(body)
-
-  if (response.status !== 200 || Option.isNone(team)) {
-    return yield* Effect.die(teamIdentityError())
-  }
-
-  return team.value.teamId
-}).pipe(
-  Effect.timeout('10 seconds'),
-  Effect.catch(() => Effect.die(teamIdentityError())),
-)
-
-const teamId = await Effect.runPromise(readTeamId.pipe(Effect.provide(FetchHttpClient.layer)))
-
-const readCloudflare = Effect.fnUntraced(function* readCloudflare(path: string) {
-  const auth = yield* Cloudflare.CloudflareEnvironment.current
-  const client = yield* HttpClient.HttpClient
-
-  const request = HttpClientRequest.get(`https://api.cloudflare.com/client/v4/${path}`)
-
-  const authorized =
-    auth.type === 'apiKey'
-      ? request.pipe(
-          HttpClientRequest.setHeaders({
-            'X-Auth-Email': Redacted.value(auth.email),
-            'X-Auth-Key': Redacted.value(auth.apiKey),
-          }),
-        )
-      : request.pipe(
-          HttpClientRequest.bearerToken(
-            Redacted.value(auth.type === 'oauth' ? auth.accessToken : auth.apiToken),
-          ),
-        )
-
-  const response = yield* client.execute(authorized)
-  const body = yield* response.json
-
-  return { status: response.status, body }
-})
-
-const accountEndpoint = (path: string) => `accounts/${target.accountId}/${path}`
+const { teamId } = identity.value
+const stackName = `affect-org-${target.accountId}-${teamId}-${target.repositoryId}`
 
 const verifyWorkerIngress = Effect.fnUntraced(
   function* verifyWorkerIngress(hostname: string) {
     const [routes, script] = yield* Effect.all(
       [
-        readCloudflare(accountEndpoint(`workers/domains?service=${target.worker}`)),
-        readCloudflare(accountEndpoint(`workers/scripts/${target.worker}/subdomain`)),
+        readAccount(`workers/domains?service=${target.worker}`),
+        readAccount(`workers/scripts/${target.worker}/subdomain`),
       ],
       { concurrency: 2 },
     )
@@ -181,19 +190,13 @@ const verifyWorkerIngress = Effect.fnUntraced(
       }),
     )(script.body)
 
-    const failure = Schema.decodeUnknownOption(
-      Schema.Struct({ errors: Schema.Array(Schema.Struct({ code: Schema.Int })) }),
-    )(script.body)
-
-    const absent =
-      script.status === 404 &&
-      Option.isSome(failure) &&
-      Arr.some<{ code: number }>(({ code }) => code === 10_007)(failure.value.errors)
+    const absent = workerAbsent(script)
 
     if (
       routes.status !== 200 ||
       Option.isNone(domains) ||
       (domains.value.result_info?.total_pages ?? 1) > 1 ||
+      (!target.production && domains.value.result.length > 0) ||
       (!absent && (script.status !== 200 || Option.isNone(flags)))
     ) {
       return yield* Effect.die(new Error('Cloudflare did not confirm the existing Worker routes.'))
@@ -213,7 +216,45 @@ const verifyWorkerIngress = Effect.fnUntraced(
       return yield* Effect.die(new Error(issue))
     }
 
-    return yield* Effect.void
+    if (absent) {
+      return yield* Effect.undefined
+    }
+
+    const scripts = yield* readAccount('workers/scripts')
+
+    const listed = Schema.decodeUnknownOption(
+      Schema.Struct({
+        success: Schema.Literal(true),
+        result: Schema.Array(
+          Schema.Struct({
+            id: Schema.String,
+            tag: Schema.optionalKey(Schema.NullOr(Schema.String)),
+            tags: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.String))),
+          }),
+        ),
+      }),
+    )(scripts.body)
+
+    const worker = Option.isSome(listed)
+      ? Arr.findFirst(listed.value.result, (item) => item.id === target.worker)
+      : Option.none()
+
+    const tags = [
+      `alchemy:stack:${stackName}`,
+      `alchemy:stage:${target.stage}`,
+      'alchemy:id:Website',
+    ]
+
+    if (
+      scripts.status !== 200 ||
+      Option.isNone(worker) ||
+      !Schema.is(Schema.NonEmptyString)(worker.value.tag) ||
+      !Arr.every<string>((tag) => Arr.contains(worker.value.tags ?? [], tag))(tags)
+    ) {
+      throw new Error('Could not establish ownership of the existing Worker.')
+    }
+
+    return worker.value.tag
   },
   Effect.timeout('10 seconds'),
   Effect.orDie,
@@ -221,7 +262,7 @@ const verifyWorkerIngress = Effect.fnUntraced(
 
 const verifyCustomHostname = Effect.fnUntraced(
   function* verifyCustomHostname(hostname: string, zoneId: string) {
-    const domains = yield* readCloudflare(accountEndpoint(`workers/domains?hostname=${hostname}`))
+    const domains = yield* readAccount(`workers/domains?hostname=${hostname}`)
 
     const attached = Schema.decodeUnknownOption(
       Schema.Struct({
@@ -308,58 +349,92 @@ const previewAccess = Effect.fnUntraced(function* previewAccess(hostname: string
     domain: hostname,
     allowedIdps: [idp.identityProviderId],
     autoRedirectToIdentity: true,
-    policies: [{ decision: 'allow', include }],
+    policies: publicPreview
+      ? [{ decision: 'bypass', include: ['everyone'] }]
+      : [{ decision: 'allow', include }],
   })
 })
 
-// Keep the existing state key for a repository regardless of what invokes Actions.
+// Validate the read-only target before constructing any provisionable state store.
+const domain = target.production
+  ? {
+      name: target.hostname,
+      zoneId: await Effect.runPromise(
+        findActiveZoneId({
+          domain: target.hostname,
+          accountId: target.accountId,
+          readCloudflare,
+        }).pipe(Effect.timeout('10 seconds')),
+      ),
+    }
+  : null
+
+const hostname =
+  domain?.name ??
+  previewHostname({
+    worker: target.worker,
+    response: await Effect.runPromise(readAccount('workers/subdomain')),
+  })
+
+const workerId = await Effect.runPromise(verifyWorkerIngress(hostname))
+
+if (domain !== null) {
+  await Effect.runPromise(verifyCustomHostname(hostname, domain.zoneId))
+}
+
+const config = ConfigProvider.layer(
+  ConfigProvider.fromEnv({
+    env: {
+      CI: 'true',
+      CLOUDFLARE_API_TOKEN: cloudflare,
+      CLOUDFLARE_ACCOUNT_ID: target.accountId,
+    },
+  }),
+)
+
+const providers = Layer.mergeAll(
+  Cloudflare.providers(),
+  Convex.providers(Convex.fromValues({ accessToken: Redacted.make(convex) })),
+  Alchemy.RandomProvider(),
+).pipe(Layer.provideMerge(FetchHttpClient.layer), Layer.provide(config))
+
 export default Alchemy.Stack(
-  `affect-org-${target.accountId}-${teamId}-${target.repositoryId}`,
+  stackName,
   {
-    providers: Layer.mergeAll(
-      Cloudflare.providers(),
-      Convex.providers(credentials),
-      Alchemy.RandomProvider(),
-    ).pipe(Layer.provideMerge(FetchHttpClient.layer)),
-    state: Cloudflare.state({ accountId: target.accountId, workerName: 'affect-org-state' }),
+    providers: target.production
+      ? providers
+      : previewProviders({
+          close: request.close,
+          readAccount,
+          readConvex,
+          worker: target.worker,
+          hostname,
+          stage: target.stage,
+        }).pipe(Layer.provideMerge(providers)),
+    state: checkedState({
+      target,
+      teamId,
+      hostname,
+      zoneId: domain?.zoneId,
+      workerId,
+      verifyClosure,
+      readConvex,
+      readAccount,
+    }).pipe(Layer.provide(config)),
   },
   Effect.gen(function* stack() {
-    const { stage } = yield* Alchemy.Stack
-    const { accountId } = yield* yield* Cloudflare.CloudflareEnvironment
+    const { accountId } = target
 
-    if (stage !== target.stage || accountId !== target.accountId) {
-      return yield* Effect.die(
-        new Error('Alchemy stage or Cloudflare account differs from the requested target.'),
-      )
-    }
-
-    const domain = target.production
-      ? {
-          name: target.hostname,
-          zoneId: yield* findActiveZoneId({
-            domain: target.hostname,
-            accountId,
-            readCloudflare,
-          }).pipe(Effect.timeout('10 seconds'), Effect.orDie),
-        }
-      : null
-
-    const hostname =
-      domain?.name ??
-      (yield* readCloudflare(accountEndpoint('workers/subdomain')).pipe(
-        Effect.timeout('10 seconds'),
-        Effect.orDie,
-        Effect.map((response) => previewHostname({ worker: target.worker, response })),
-      ))
-
-    yield* verifyWorkerIngress(hostname)
-
-    if (domain !== null) {
-      yield* verifyCustomHostname(hostname, domain.zoneId)
+    if (settings === undefined || bindings === undefined) {
+      throw new Error('Deploy requires application bindings.')
     }
 
     const productionEmail = domain === null ? undefined : yield* managedEmail(domain.zoneId)
-    const convexProject = yield* projectResource
+
+    const convexProject = target.production
+      ? yield* Convex.Project('Project', { name: target.project })
+      : yield* Convex.Project.ref('Project', { stage: 'prod' })
+
     const authSecret = yield* Alchemy.makeRandom('AuthSecret')
 
     const { backendEnv, publicEnv } = alchemyBindings({
@@ -373,10 +448,10 @@ export default Alchemy.Stack(
     })
 
     const backend = yield* Convex.Deployment('Backend', {
-      project: convexProject,
+      project: target.production ? convexProject : { projectId: convexProject.projectId },
       ...(target.production
         ? { type: 'prod' as const }
-        : { type: 'preview' as const, name: stage }),
+        : { type: 'preview' as const, name: target.stage }),
       source: './convex',
       env: { ...backendEnv, ...redactBindings(bindings.convex) },
     })
@@ -401,7 +476,7 @@ export default Alchemy.Stack(
     const website = yield* Cloudflare.Website.Vite('Website', {
       ...ingress,
       rootDir: './apps/web',
-      memo: { lockfile: true },
+      memo: { include: ['**/*', '../../app-config.ts'], lockfile: true },
       env: { ...browserEnv, ...redactBindings(bindings.worker) },
     })
 
@@ -410,5 +485,8 @@ export default Alchemy.Stack(
       siteUrl: website.url,
       convexUrl: backend.url,
     }
-  }),
+  }).pipe(
+    Alchemy.AdoptPolicy.adopt(false),
+    target.production ? Alchemy.RemovalPolicy.protect() : Alchemy.RemovalPolicy.destroy(),
+  ),
 )

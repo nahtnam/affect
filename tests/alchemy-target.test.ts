@@ -1,4 +1,4 @@
-import { Effect, String } from 'effect'
+import { Array, Effect, String, pipe } from 'effect'
 import { describe, expect, it, vi } from 'vitest'
 import { appName } from '../app-config'
 import {
@@ -10,7 +10,15 @@ import {
 
 const prodAccount = String.repeat(32)('1')
 const zoneId = String.repeat(32)('3')
-const project = String.toLowerCase(appName)
+
+const project = pipe(
+  appName,
+  String.toLowerCase,
+  String.split(/[^a-z0-9]+/u),
+  Array.filter(String.isNonEmpty),
+  Array.join('-'),
+)
+
 const stage = 'pr-123'
 const domain = 'app.example.test'
 

@@ -26,7 +26,7 @@ const deliver = (expectedFrom: string | { address: string; name: string }) => {
 
       assert.deepStrictEqual(payload, {
         from: expectedFrom,
-        subject: 'Your Affect verification code',
+        subject: `Your ${appName} verification code`,
         text: 'Your verification code is 123456. It expires in 5 minutes. If you did not request this code, you can ignore this email.',
         to: 'otp@example.com',
       })

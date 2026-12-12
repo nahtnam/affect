@@ -1,7 +1,12 @@
 import type { DeploymentInput } from '@samebase/alchemy-convex'
 import type { Output } from 'alchemy/Output'
 import type { EnvFromDefinition } from 'convex/server'
-import { Array, Record, Redacted, Schema, String } from 'effect'
+import { Option, Record, Redacted, Schema, String } from 'effect'
+import { contains, filter, makeBy, map } from 'effect/Array'
+import { env as processEnv, getBuiltinModule, stderr } from 'node:process'
+import { appEnv } from '../app-env'
+import type { AppSecret } from './app-env-schema'
+import { appEnvEntries } from './app-env-schema'
 import type envDefinition from '../convex/envDefinition'
 import type { publicEnv as publicEnvKeys } from '../convex/envDefinition'
 
@@ -40,86 +45,185 @@ const inputs = {
   },
 } as const
 
-const bindingName = Schema.String.check(
-  Schema.isMaxLength(256),
-  Schema.isPattern(/^APP_[A-Z0-9_]+$/u),
-)
-
-const bindingConsumer = Schema.Literals(['convex', 'worker'])
-const bindingStage = Schema.Literals(['production', 'preview'])
-
-const bindingDeclarations = Schema.fromJsonString(
-  Schema.Record(
-    bindingName,
-    Schema.Struct({
-      consumers: Schema.Array(bindingConsumer).check(Schema.isNonEmpty(), Schema.isUnique()),
-      stages: Schema.Array(bindingStage).check(Schema.isNonEmpty(), Schema.isUnique()),
-    }),
-  ),
-)
-
-const bindingValues = Schema.fromJsonString(Schema.Record(bindingName, Schema.String))
+const slots = makeBy(16, (index) => `APP_SECRET_${String.padStart(2, '0')(`${index}`)}`)
+const suffix = String.slice('APP_'.length)
 const bindingLimits = { convex: 8 * 1024, worker: 5000 }
+const secretLine = singleLine.check(Schema.makeFilter((value) => String.trim(value) !== ''))
+const encodeKeys = Schema.encodeOption(Schema.fromJsonString(Schema.Array(Schema.String)))
 
-const readBindingsJson = <T>(
-  schema: Schema.Codec<T, string>,
-  raw: string | undefined,
-  limit: number,
-  label: string,
-) => {
-  if (raw !== undefined && Buffer.byteLength(raw) > limit) {
-    throw new Error(`${label} exceeds its size limit.`)
+type AppBindings = Record<keyof typeof bindingLimits, Record<string, string>>
+
+const isProduction = (stage: string | undefined) => {
+  if (!/^(?:prod|pr-[1-9][0-9]{0,8})$/u.test(stage ?? '')) {
+    throw new Error('Set ALCHEMY_STAGE to prod or pr-<number>.')
   }
 
-  const decoded = Schema.decodeOption(schema)(raw ?? '{}', { onExcessProperty: 'error' })
-
-  if (decoded._tag === 'None') {
-    throw new Error(`${label} has an invalid format.`)
-  }
-
-  return decoded.value
+  return stage === 'prod'
 }
 
-export const alchemyAppBindings = ({
-  declarations,
-  values,
-  production,
-}: {
-  declarations: string | undefined
-  values: string | undefined
-  production: boolean
-}) => {
-  const declared = readBindingsJson(bindingDeclarations, declarations, 4096, '.affect/env.json')
-  const configured = readBindingsJson(bindingValues, values, 48 * 1024, 'AFFECT_APP_SECRETS')
+const appSlots = (declarations: Record<string, AppSecret>, production: boolean) => {
   const stage = production ? 'production' : 'preview'
 
-  const bindings: Record<typeof bindingConsumer.Type, Record<string, string>> = {
-    convex: {},
-    worker: {},
+  const entries = filter(appEnvEntries(declarations), ([, { stages }]) => contains(stages, stage))
+
+  if (entries.length > slots.length) {
+    throw new Error(
+      `app-env.ts exceeds the ${slots.length} application secrets allowed for ${stage}.`,
+    )
   }
 
-  for (const [name, declaration] of Record.toEntries(declared)) {
-    if (!Array.contains(declaration.stages, stage)) {
-      continue
-    }
+  const keys = map(slots, (_, index) => suffix(entries[index]?.[0] ?? ''))
 
-    const value = configured[name]
+  return { entries, keys: Option.getOrThrow(encodeKeys(keys)) }
+}
 
-    if (value === undefined || String.trim(value) === '' || String.includes('\0')(value)) {
-      throw new Error(`Set ${name} in the ${stage} application secret.`)
-    }
+if (import.meta.main) {
+  const { keys } = appSlots(appEnv, isProduction(processEnv['ALCHEMY_STAGE']))
+  const output = processEnv['GITHUB_OUTPUT']
 
-    for (const consumer of declaration.consumers) {
-      if (Buffer.byteLength(value) > bindingLimits[consumer]) {
-        throw new Error(`${name} exceeds the ${consumer} binding size limit.`)
+  if (output === undefined || output === '') {
+    throw new Error('GitHub Actions must supply GITHUB_OUTPUT.')
+  }
+
+  getBuiltinModule('node:fs').appendFileSync(output, `keys=${keys}\n`)
+}
+
+// The CI runner hides arbitrary stack errors. Report only our own diagnostics with
+// validated names here, never schema causes, supplied mappings or input values.
+const bindingError = (env: NodeJS.ProcessEnv, message: string) => {
+  if (env === processEnv && env['GITHUB_ACTIONS'] === 'true') {
+    stderr.write(`${message}\n`)
+  }
+
+  return new Error(message)
+}
+
+const takeSlots = (env: NodeJS.ProcessEnv) => {
+  const mapping = env['AFFECT_APP_SLOT_KEYS']
+
+  const legacy =
+    (env['AFFECT_APP_SECRETS'] ?? '') !== '' || env['AFFECT_HAS_LEGACY_APP_SECRETS'] === 'true'
+
+  const values = map(slots, (name) => env[name])
+  let overflow = false
+
+  // Scrub before validation so even failures cannot pass slots to provider subprocesses.
+  for (const name of Record.keys<string, string | undefined>(env)) {
+    if (String.startsWith('APP_SECRET_')(name)) {
+      if (!contains(slots, name) && (env[name] ?? '') !== '') {
+        overflow = true
       }
 
-      bindings[consumer][name] = value
+      if (!Reflect.deleteProperty(env, name)) {
+        throw bindingError(
+          env,
+          'Could not clear application secret slots from the process environment.',
+        )
+      }
     }
   }
 
-  return bindings
+  Reflect.deleteProperty(env, 'AFFECT_APP_SLOT_KEYS')
+  Reflect.deleteProperty(env, 'AFFECT_APP_SECRETS')
+
+  if (overflow) {
+    throw bindingError(
+      env,
+      'Unexpected application secret slot outside APP_SECRET_00 through APP_SECRET_15.',
+    )
+  }
+
+  return { mapping, legacy, values }
 }
+
+export const appBindingReader =
+  (declarations: Record<string, AppSecret>) =>
+  ({
+    env,
+    production,
+    legacyDeclarationExists,
+  }: {
+    env: NodeJS.ProcessEnv
+    production: boolean
+    legacyDeclarationExists: boolean
+  }) => {
+    const { mapping, legacy, values } = takeSlots(env)
+
+    if (legacyDeclarationExists || legacy) {
+      throw bindingError(
+        env,
+        'Move .affect/env.json declarations to app-env.ts and replace the legacy JSON secret with individual APP_PRODUCTION_* or APP_PREVIEW_* GitHub Actions secrets.',
+      )
+    }
+
+    if (env['ALCHEMY_STAGE'] !== undefined && isProduction(env['ALCHEMY_STAGE']) !== production) {
+      throw bindingError(
+        env,
+        'ALCHEMY_STAGE does not match the requested application secret stage.',
+      )
+    }
+
+    const { entries, keys } = appSlots(declarations, production)
+
+    if (mapping !== keys) {
+      throw bindingError(
+        env,
+        'AFFECT_APP_SLOT_KEYS must match the stage mapping generated from app-env.ts.',
+      )
+    }
+
+    const bindings: AppBindings = {
+      convex: {},
+      worker: {},
+    }
+
+    for (const [index, raw] of values.entries()) {
+      const entry = entries[index]
+
+      if (entry === undefined) {
+        if (raw !== undefined && raw !== '') {
+          throw bindingError(
+            env,
+            `Unexpected value in unused application secret slot ${slots[index]}.`,
+          )
+        }
+
+        continue
+      }
+
+      const [name, { consumers, required, schema }] = entry
+      const secret = `APP_${production ? 'PRODUCTION' : 'PREVIEW'}_${suffix(name)}`
+
+      if (raw === undefined || raw === '') {
+        if (required) {
+          throw bindingError(env, `Set the required GitHub Actions secret ${secret}.`)
+        }
+
+        continue
+      }
+
+      const decoded = Schema.is(secretLine)(raw) ? Schema.decodeExit(schema)(raw) : undefined
+
+      if (decoded?._tag !== 'Success' || !Schema.is(secretLine)(decoded.value)) {
+        throw bindingError(
+          env,
+          `${secret} must be a nonblank single line matching its schema in app-env.ts.`,
+        )
+      }
+
+      for (const consumer of consumers) {
+        if (Buffer.byteLength(decoded.value) > bindingLimits[consumer]) {
+          throw bindingError(env, `${secret} exceeds the ${consumer} binding size limit.`)
+        }
+
+        bindings[consumer][name] = decoded.value
+      }
+    }
+
+    return bindings
+  }
+
+export const readAlchemyAppBindings = appBindingReader(appEnv)
 
 const readInput = <T>(
   env: NodeJS.ProcessEnv,

@@ -1,6 +1,7 @@
 import { Effect, Result, Schema, String } from 'effect'
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
+import { appName } from '../app-config'
 import { env as deployment } from './_generated/server'
 import {
   emailEnvironment,
@@ -49,7 +50,7 @@ export type RenderedEmail = {
 
 const renderVerificationEmail = (to: string, otp: string, from?: string): RenderedEmail => {
   const message = {
-    subject: 'Your Affect verification code',
+    subject: `Your ${appName} verification code`,
     text: `Your verification code is ${otp}. It expires in 5 minutes. If you did not request this code, you can ignore this email.`,
     to,
   }

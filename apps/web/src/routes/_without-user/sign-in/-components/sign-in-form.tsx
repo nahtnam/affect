@@ -20,13 +20,15 @@ type RequestCode = (email: string) => Promise<{ error: CodeError | null }>
 type SignInState = {
   email: string
   error: string | null
-  sent: boolean
+  enteringCode: boolean
 }
 
+const localDemo = import.meta.env.DEV && import.meta.env.AFFECT_LOCAL
+
 const initialState: SignInState = {
-  email: '',
+  email: localDemo ? 'demo@example.test' : '',
   error: null,
-  sent: false,
+  enteringCode: localDemo,
 }
 
 const formString = (value: FormDataEntryValue | null) => (Predicate.isString(value) ? value : '')
@@ -69,7 +71,7 @@ const submit = async (
   state: SignInState,
   form: FormData,
 ): Promise<SignInState> => {
-  const action = form.get('action')
+  const action = localDemo ? 'verify' : form.get('action')
 
   if (action === 'change') {
     return initialState
@@ -77,10 +79,10 @@ const submit = async (
 
   const emailValue = form.get('email')
   const otpValue = form.get('otp')
-  const { email: stateEmail, sent } = state
+  const { email: stateEmail, enteringCode } = state
   let email = stateEmail
 
-  if (!sent) {
+  if (!enteringCode) {
     email = String.toLowerCase(String.trim(formString(emailValue)))
   }
 
@@ -121,7 +123,7 @@ const submit = async (
     return {
       email,
       error: null,
-      sent: true,
+      enteringCode: true,
     }
   } catch {
     return {
@@ -147,9 +149,18 @@ export const SignInForm = ({
   return (
     <section className="flex w-full max-w-sm flex-col gap-6">
       <div className="flex flex-col gap-2">
-        <h1 className="text-2xl font-semibold tracking-tight">Sign in to your account</h1>
+        <h1 className="text-2xl font-semibold tracking-tight">
+          {localDemo ? 'Sign in to the local demo' : 'Sign in to your account'}
+        </h1>
         <p className="text-muted-foreground text-sm">
-          Use your email address and we&apos;ll send you a one-time code.
+          {localDemo ? (
+            <>
+              Run <code className="whitespace-nowrap">bun run local:code</code> in another terminal
+              at the project root.
+            </>
+          ) : (
+            "Use your email address and we'll send you a one-time code."
+          )}
         </p>
       </div>
       {state.error === null ? null : (
@@ -158,7 +169,7 @@ export const SignInForm = ({
         </Alert>
       )}
       <form action={action} className="flex flex-col gap-4">
-        {state.sent ? (
+        {state.enteringCode ? (
           <Field>
             <FieldLabel htmlFor="otp">Verification code</FieldLabel>
             <Input
@@ -198,12 +209,12 @@ export const SignInForm = ({
           disabled={pending}
           name="action"
           type="submit"
-          value={state.sent ? 'verify' : 'send'}
+          value={state.enteringCode ? 'verify' : 'send'}
         >
           {pending ? <Spinner /> : null}
-          {state.sent ? 'Verify code' : 'Send code'}
+          {state.enteringCode ? 'Verify code' : 'Send code'}
         </Button>
-        {state.sent ? (
+        {state.enteringCode && !localDemo ? (
           <>
             <Button
               disabled={pending}

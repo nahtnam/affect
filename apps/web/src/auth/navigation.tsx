@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react'
 
 import { Button } from '#/components/ui/button'
 
+import { appName } from '../../../../app-config'
 import { hasAdminRole, sessionDeniesAdmin } from './client'
 import type { authClient } from './client'
 import { useLiveRouteViewer } from './live-route-viewer'
@@ -57,7 +58,13 @@ const pendingNavigation = (session: Session, bootstrap: NavigationIdentity | nul
   return bootstrap === 'admin' && hasAdminRole(session.data.user.role) ? 'admin' : 'member'
 }
 
-export const Navbar = ({ initial, session }: { initial: NavigationIdentity; session: Session }) => {
+export const useNavigationIdentity = ({
+  initial,
+  session,
+}: {
+  initial: NavigationIdentity
+  session: Session
+}) => {
   const auth = useConvexAuth()
   const viewer = viewerQuery.useQuery({}, { enabled: auth.isAuthenticated })
   const [bootstrap, setBootstrap] = useState<NavigationIdentity | null>(initial)
@@ -90,6 +97,10 @@ export const Navbar = ({ initial, session }: { initial: NavigationIdentity; sess
     setBootstrap(pendingIdentity)
   }
 
+  return identity
+}
+
+export const Navbar = ({ identity }: { identity: NavigationIdentity | null }) => {
   const hasViewer = identity === 'member' || identity === 'admin'
   let accountControl = null
 
@@ -124,10 +135,10 @@ export const Navbar = ({ initial, session }: { initial: NavigationIdentity; sess
         className="mx-auto flex w-full max-w-5xl items-center justify-between gap-4 px-4 py-3 sm:px-6"
       >
         <Link
-          className="shrink-0 text-sm font-semibold tracking-tight"
+          className="text-sm font-semibold tracking-tight wrap-anywhere"
           to={hasViewer ? '/app' : '/'}
         >
-          Affect
+          {appName}
         </Link>
         <div className="flex items-center gap-2">
           {identity === 'admin' ? (

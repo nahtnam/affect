@@ -2,6 +2,7 @@ name: Keyless local smoke
 on:
   pull_request:
     paths:
+      - app-config.ts
       - scripts/dev.sh
       - scripts/activate.sh
       - scripts/local.ts
@@ -16,6 +17,7 @@ on:
   push:
     branches: [main]
     paths:
+      - app-config.ts
       - scripts/dev.sh
       - scripts/activate.sh
       - scripts/local.ts
@@ -64,7 +66,8 @@ jobs:
             ' _ "$0" "$RUNNER_TEMP" "$PATH"
           fi
           local_app() { bun run "local:$@"; }
-          trap 'local_app stop' EXIT
+          cookies=$(mktemp "$RUNNER_TEMP/session.XXXXXX")
+          trap 'rm -f "$cookies"; local_app stop' EXIT
           bun run dev >"$RUNNER_TEMP/dev.log" 2>&1 &
           dev_pid=$!
           for i in {1..240}; do
@@ -75,15 +78,22 @@ jobs:
           done
           grep -q 'no development decryption key' "$RUNNER_TEMP/dev.log"
           [[ "$line" == URL=http://*.localhost:* ]]
-          curl --fail --silent --show-error "${line#URL=}" -o "$RUNNER_TEMP/page"
-          grep -q '>Affect</h1>' "$RUNNER_TEMP/page"
+          origin=${line#URL=}
+          response=$(curl -fsS -o /dev/null -w '%{http_code} %{content_type} %{size_download}' "$origin/")
+          [[ "$response" == '200 text/html'* && "${response##* }" -gt 0 ]]
           [[ "$(local_app count)" == 1 ]]
           local_app seed
           [[ "$(local_app count)" == 1 ]]
           otp=$(local_app code)
-          curl --fail --silent --show-error "${line#URL=}/api/auth/sign-in/email-otp" \
-            -H "Origin: ${line#URL=}" -H 'Content-Type: application/json' \
+          curl -fsS -c "$cookies" "$origin/api/auth/sign-in/email-otp" \
+            -H "Origin: $origin" -H 'Content-Type: application/json' \
             --data-binary @- -o /dev/null <<< "{\"email\":\"demo@example.test\",\"otp\":\"$otp\"}"
+          protected_status() { curl -fsS -b "$cookies" -o /dev/null -w '%{http_code}' "$origin/app"; }
+          [[ "$(protected_status)" == 200 ]]
+          curl -fsS -b "$cookies" "$origin/api/auth/sign-out" -o /dev/null \
+            -H "Origin: $origin" -H 'Content-Type: application/json' --data '{}'
+          # Replay the original cookie. Sign-out must invalidate it on the server.
+          [[ "$(protected_status)" == 307 ]]
           crash_cli() {
             cli_pid=$(jq -r .pid .setup.local/anonymous/runtime.json)
             vite_pid=$(pgrep -P "$cli_pid" -f 'vite/bin/vite.js')

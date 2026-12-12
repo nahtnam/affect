@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url'
 import { Predicate, Schema, String as EffectString } from 'effect'
 import { describe, expect, it } from 'vitest'
 
+import type { NavigationIdentity } from './viewer'
+
 const host = '127.0.0.1'
 const appRoot = fileURLToPath(new URL('../..', import.meta.url))
 
@@ -155,48 +157,37 @@ const redirectResult = (page: Awaited<ReturnType<typeof readPage>>) => ({
   cache: page.cache,
   location: page.location,
   status: page.status,
-  restrictedContent: /Administration|Your account|Sign in to your account|@example\.test/u.test(
-    page.body,
-  ),
+  empty: page.body.length === 0,
 })
 
 const expectedRedirect = (location: string) => ({
   cache: 'private, no-store',
   location,
-  restrictedContent: false,
+  empty: true,
   status: 307,
 })
 
-const navbar = (page: Awaited<ReturnType<typeof readPage>>) => {
-  const [nav = ''] =
-    /<nav\b[^>]*aria-label="Primary navigation"[^>]*>[\s\S]*?<\/nav>/u.exec(page.body) ?? []
+// Check the router's server-to-browser handoff, independent of how a page renders it.
+const hydration = ({ body }: Awaited<ReturnType<typeof readPage>>) => ({
+  identity: /initialNavigation:"(?<identity>[^"]+)"/u.exec(body)?.groups?.['identity'],
+  viewer: /privateViewerId:(?<viewer>null|"[^"]+")/u.exec(body)?.groups?.['viewer'],
+  leaked: /fixture-not-a-jwt-|private-fixture-error|fixture-timestamp/u.test(body),
+})
 
-  return {
-    admin: /<a\b[^>]*href="\/admin"[^>]*>Admin<\/a>/u.test(nav),
-    brandHref: /<a\b[^>]*href="(?<href>[^"]+)"[^>]*>Affect<\/a>/u.exec(nav)?.groups?.['href'],
-    pending: EffectString.includes('Loading navigation')(nav),
-    signIn: /<a\b[^>]*href="\/sign-in"[^>]*>Sign in<\/a>/u.test(nav),
-    signOut: /<button\b[^>]*>Sign out<\/button>/u.test(nav),
-  }
-}
+const expectedHydration = (identity: NavigationIdentity, viewer?: string) => ({
+  identity,
+  viewer: viewer === undefined ? 'null' : `"fixture-${viewer}"`,
+  leaked: false,
+})
 
-const anonymousNav = {
-  admin: false,
-  brandHref: '/',
-  pending: false,
-  signIn: true,
-  signOut: false,
-}
-
-const memberNav = { ...anonymousNav, brandHref: '/app', signIn: false, signOut: true }
-const adminNav = { ...memberNav, admin: true }
-const unknownNav = { ...anonymousNav, signIn: false }
-
-const assertPublicHtml = (page: Awaited<ReturnType<typeof readPage>>, actor?: string) => {
+const assertPublicHtml = (
+  page: Awaited<ReturnType<typeof readPage>>,
+  identity: NavigationIdentity,
+  actor?: string,
+) => {
   expect(page.status).toBe(200)
   expect(page.cache).toBe('private, no-store')
-  expect(page.body).toMatch(/<h1\b[^>]*>Affect<\/h1>/u)
-  expect(page.body).not.toMatch(/fixture-not-a-jwt-|private-fixture-error|fixture-timestamp/u)
+  expect(hydration(page)).toStrictEqual(expectedHydration(identity))
 
   for (const { id, email } of accounts.values()) {
     expect(page.body).not.toContain(id)
@@ -210,23 +201,23 @@ const assertPublicHtml = (page: Awaited<ReturnType<typeof readPage>>, actor?: st
 
 const adminResult = (page: Awaited<ReturnType<typeof readPage>>, own: string, other: string) => ({
   cache: page.cache,
-  nav: navbar(page),
-  ownEmailInHtml: new RegExp(`<p[^>]*>${own}-ssr@example\\.test</p>`, 'u').test(page.body),
-  otherEmailPresent: EffectString.includes(`${other}-ssr@example.test`)(page.body),
-  tokenPresent: EffectString.includes('fixture-not-a-jwt-')(page.body),
+  hydration: hydration(page),
+  ownEmail: EffectString.includes(`${own}-ssr@example.test`)(page.body),
+  otherViewer:
+    EffectString.includes(`${other}-ssr@example.test`)(page.body) ||
+    EffectString.includes(`fixture-${other}`)(page.body),
   status: page.status,
 })
 
-const expectedAdmin = {
+const expectedAdmin = (actor: string) => ({
   cache: 'private, no-store',
-  nav: adminNav,
-  otherEmailPresent: false,
-  ownEmailInHtml: true,
+  hydration: expectedHydration('admin', actor),
+  otherViewer: false,
+  ownEmail: true,
   status: 200,
-  tokenPresent: false,
-}
+})
 
-describe('Start initial response', () => {
+describe.each([false, true])('Start initial response (keyless %s)', (keyless) => {
   it('authorizes the first document and isolates concurrent viewers before hydration', async () => {
     const fixture = startBackendFixture()
     const backendPort = await listen(fixture.server)
@@ -243,6 +234,7 @@ describe('Start initial response', () => {
       cwd: appRoot,
       env: {
         ...parentEnv,
+        AFFECT_LOCAL: keyless ? '1' : '0',
         CONVEX_DEPLOY_KEY: '',
         HOST: host,
         NODE_ENV: 'development',
@@ -279,21 +271,10 @@ describe('Start initial response', () => {
         readPage(origin, '/', 'lookup-error:home'),
       ])
 
-      assertPublicHtml(anonymousHome)
-      assertPublicHtml(memberHome, 'member:home')
-      assertPublicHtml(adminHome, 'alpha:home')
-      assertPublicHtml(failedHome, 'lookup-error:home')
-      expect({
-        admin: navbar(adminHome),
-        anonymous: navbar(anonymousHome),
-        failed: navbar(failedHome),
-        member: navbar(memberHome),
-      }).toStrictEqual({
-        admin: adminNav,
-        anonymous: anonymousNav,
-        failed: unknownNav,
-        member: memberNav,
-      })
+      assertPublicHtml(anonymousHome, 'anonymous')
+      assertPublicHtml(memberHome, 'member', 'member:home')
+      assertPublicHtml(adminHome, 'admin', 'alpha:home')
+      assertPublicHtml(failedHome, 'unavailable', 'lookup-error:home')
 
       const [signedOut, signedIn, denied, revoked, failed, alpha, beta, canonical, confirmed, app] =
         await Promise.all([
@@ -313,40 +294,52 @@ describe('Start initial response', () => {
         alpha: adminResult(alpha, 'alpha', 'beta'),
         app: {
           cache: app.cache,
-          content: /<h1\b[^>]*>Your account<\/h1>/u.test(app.body),
-          nav: navbar(app),
+          hydration: hydration(app),
           status: app.status,
         },
         beta: adminResult(beta, 'beta', 'alpha'),
         canonical: redirectResult(canonical),
         confirmed: {
           cache: confirmed.cache,
-          form: /<input[^>]+name="email"/u.test(confirmed.body),
-          nav: navbar(confirmed),
+          email: /<input[^>]+name="email"/u.test(confirmed.body),
+          otp: /<input[^>]+name="otp"/u.test(confirmed.body),
+          action: /<(?=[^>]+\bname="action")[^>]+\bvalue="(?<action>send|verify)"/u.exec(
+            confirmed.body,
+          )?.groups?.['action'],
+          hydration: hydration(confirmed),
           status: confirmed.status,
         },
         denied: redirectResult(denied),
         failed: {
           cache: failed.cache,
-          error: />Something went wrong!?<\//u.test(failed.body),
-          nav: navbar(failed),
-          restrictedContent: /Sign in to your account|private-fixture-error/u.test(failed.body),
+          hydration: hydration(failed),
+          restrictedContent: /<input[^>]+name="(?:email|otp)"|@example\.test/u.test(failed.body),
           status: failed.status,
         },
         revoked: redirectResult(revoked),
         signedIn: redirectResult(signedIn),
         signedOut: redirectResult(signedOut),
       }).toStrictEqual({
-        alpha: expectedAdmin,
-        app: { cache: 'private, no-store', content: true, nav: memberNav, status: 200 },
-        beta: expectedAdmin,
+        alpha: expectedAdmin('alpha'),
+        app: {
+          cache: 'private, no-store',
+          hydration: expectedHydration('member', 'member'),
+          status: 200,
+        },
+        beta: expectedAdmin('beta'),
         canonical: expectedRedirect('/sign-in?returnTo=%2Fapp'),
-        confirmed: { cache: 'private, no-store', form: true, nav: anonymousNav, status: 200 },
+        confirmed: {
+          cache: 'private, no-store',
+          email: !keyless,
+          otp: keyless,
+          action: keyless ? 'verify' : 'send',
+          hydration: expectedHydration('anonymous'),
+          status: 200,
+        },
         denied: expectedRedirect('/app'),
         failed: {
           cache: 'private, no-store',
-          error: true,
-          nav: unknownNav,
+          hydration: expectedHydration('unavailable'),
           restrictedContent: false,
           status: 500,
         },

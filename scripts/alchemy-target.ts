@@ -15,7 +15,12 @@ const hostname = Schema.String.check(
 )
 
 const cloudflareId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/u))
-const numericId = Schema.String.check(Schema.isPattern(/^[1-9]\d*$/u))
+
+const numericId = Schema.String.check(
+  Schema.isPattern(/^[1-9]\d*$/u),
+  Schema.makeFilter((input) => Number.isSafeInteger(Number(input))),
+)
+
 const actionStage = Schema.String.check(Schema.isPattern(/^(?:prod|pr-[1-9][0-9]{0,8})$/u))
 
 const repositoryTarget = Schema.Struct({
@@ -133,6 +138,10 @@ const previewAccess = (input: string | undefined) => {
 }
 
 export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain: string }) => {
+  if ((env['CLOUDFLARE_ACCOUNT_ID'] ?? '') === '') {
+    throw new Error('Set the GitHub Actions variable CLOUDFLARE_ACCOUNT_ID for this app.')
+  }
+
   const project = pipe(
     appName,
     String.trim,
@@ -215,4 +224,127 @@ export const workerIngressIssue = ({
   }
 
   return null
+}
+
+const sha = Schema.String.check(Schema.isPattern(/^[0-9a-f]{40}$/u))
+const closedAt = Schema.String.check(Schema.isPattern(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/u))
+const main = 'refs/heads/main'
+
+const validEvent = (production: boolean, event: string | undefined) =>
+  production ? event === 'push' : event === 'pull_request' || event === 'pull_request_target'
+
+const cliArgs = (command: string, stage: string) => [
+  command,
+  '--no-input',
+  '--yes',
+  '--env-file',
+  '/dev/null',
+  '--stage',
+  stage,
+]
+
+const invalid = () =>
+  new Error('Expected an authorized GitHub Actions event and matching Alchemy stage.')
+
+export const checkedRequest = ({
+  target,
+  env,
+  args,
+  event: payload,
+}: {
+  target: ReturnType<typeof actionsTarget>
+  env: NodeJS.ProcessEnv
+  args: string[]
+  event: string
+}) => {
+  const parsedEvent = Schema.decodeOption(Schema.fromJsonString(Schema.Json))(payload)
+
+  if (Option.isNone(parsedEvent)) {
+    throw invalid()
+  }
+
+  const event = parsedEvent.value
+  const close = env['GITHUB_EVENT_NAME'] === 'pull_request_target'
+  const command = close ? 'destroy' : 'deploy'
+  const expected = cliArgs(command, target.stage)
+  const id = Schema.Literal(Number(target.repositoryId))
+
+  const repository = Schema.Struct({
+    id,
+    full_name: Schema.Literal(target.repository),
+    default_branch: Schema.Literal('main'),
+    private: Schema.Literal(true),
+    fork: Schema.Literal(false),
+  })
+
+  if (
+    !validEvent(target.production, env['GITHUB_EVENT_NAME']) ||
+    env['GITHUB_ACTIONS'] !== 'true' ||
+    env['CI'] !== 'true' ||
+    !Array.makeEquivalence(String.Equivalence)(args, expected) ||
+    !Schema.is(sha)(env['GITHUB_SHA']) ||
+    !Schema.is(Schema.Struct({ repository }))(event)
+  ) {
+    throw invalid()
+  }
+
+  if (target.production) {
+    if (
+      env['GITHUB_REF'] !== main ||
+      !Schema.is(
+        Schema.Struct({
+          ref: Schema.Literal(main),
+          deleted: Schema.Literal(false),
+          after: Schema.Literal(env['GITHUB_SHA']),
+        }),
+      )(event)
+    ) {
+      throw invalid()
+    }
+
+    return { close: false as const }
+  }
+
+  const number = Number(String.slice(3)(target.stage))
+
+  const pr = Schema.Struct({
+    number: Schema.Literal(number),
+    state: Schema.Literal(close ? 'closed' : 'open'),
+    base: Schema.Struct({ ref: Schema.Literal('main'), repo: repository }),
+    head: Schema.Struct({ sha, repo: Schema.Struct({ id }) }),
+    closed_at: close ? closedAt : Schema.Null,
+  })
+
+  const checked = Schema.decodeUnknownOption(
+    Schema.Struct({
+      action: close
+        ? Schema.Literal('closed')
+        : Schema.Literals(['opened', 'reopened', 'synchronize']),
+      number: Schema.Literal(number),
+      pull_request: pr,
+    }),
+  )(event)
+
+  if (
+    Option.isNone(checked) ||
+    env['GITHUB_REF'] !== (close ? main : `refs/pull/${number}/merge`)
+  ) {
+    throw invalid()
+  }
+
+  if (!close) {
+    return { close: false as const }
+  }
+
+  // A retry must still describe the same closure. main may have advanced since then.
+  const expectedPr = checked.value.pull_request
+
+  return {
+    close: true as const,
+    path: `repos/${target.repository}/pulls/${number}`,
+    current: (live: Schema.Json) =>
+      Schema.is(pr)(live) &&
+      live.head.sha === expectedPr.head.sha &&
+      live.closed_at === expectedPr.closed_at,
+  }
 }
