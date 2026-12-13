@@ -429,6 +429,7 @@ export default Alchemy.Stack(
       workerId,
       verifyClosure,
       readConvex,
+      readCloudflare,
       readAccount,
     }).pipe(Layer.provide(config)),
   },

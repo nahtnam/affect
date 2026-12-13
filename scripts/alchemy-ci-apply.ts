@@ -51,6 +51,7 @@ type Stage = {
   workerId: string | undefined
   verifyClosure: Effect.Effect<void> | undefined
   readConvex: ReadApi
+  readCloudflare: ReadApi
   readAccount: ReadApi
 }
 
@@ -231,10 +232,26 @@ const checkResource = Effect.fnUntraced(function* checkResource(
     resourceType === 'Cloudflare.Email.SendingSubdomain' &&
     zoneId !== undefined
   ) {
-    identity(attr, {
+    const mail = {
       name: Schema.Literal(target.mailDomain),
       zoneId: Schema.Literal(zoneId),
-      subdomainId: Schema.NonEmptyString,
+    }
+
+    checkProps(row, Schema.Struct(mail))
+
+    const { subdomainId } = identity(attr, { ...mail, subdomainId: Schema.NonEmptyString })
+
+    // The pinned provider can fall back to the name after a recorded ID disappears.
+    const live = yield* info.readCloudflare(
+      `zones/${zoneId}/email/sending/subdomains/${encodeURIComponent(subdomainId)}`,
+    )
+
+    identity(live, {
+      status: Schema.Literal(200),
+      body: Schema.Struct({
+        success: Schema.Literal(true),
+        result: Schema.Struct({ name: mail.name, tag: Schema.Literal(subdomainId) }),
+      }),
     })
   } else if (fqn === 'AuthSecret' && resourceType === 'Alchemy.Random') {
     identity(attr, { text: Schema.Redacted(Schema.NonEmptyString) })

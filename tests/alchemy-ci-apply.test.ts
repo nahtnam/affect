@@ -204,13 +204,23 @@ globalThis.fetch = async (input, init) => {
     data.backendPresent = false; persist(); return new Response(null,{status:204})
   }
   if (path === '/client/v4/zones') return ok([{id:'1'.repeat(32),account:{id:data.accountId},status:'active',name:'app.example.test'}])
+  const mailPath = '/client/v4/zones/' + '1'.repeat(32) + '/email/sending/subdomains'
+  const ownMail = { tag:'mail-id', name:'mail.app.example.test', enabled:true, preview_enabled:false }
+  const foreignMail = { ...ownMail, tag:'foreign-mail-id', preview_enabled:true }
+  if (method === 'POST' && path === mailPath) {
+    data.mail = ownMail; persist(); return ok(data.mail)
+  }
+  if (method === 'GET' && path === mailPath) return ok(data.foreignMail ? [foreignMail] : data.mail ? [data.mail] : [])
+  if (method === 'GET' && path === mailPath + '/mail-id') return data.foreignMail
+    ? absent(2033, 'Sending Subdomain Not Found') : ok(data.mail)
+  if (method === 'PATCH' && path === mailPath + '/foreign-mail-id') return ok({ ...foreignMail, preview_enabled:false })
   if (path.endsWith('/dns_records')) return ok([])
   throw new Error('Unexpected synthetic request ' + method + ' ' + path)
 }
 `
 
 // Replace only expensive build and provisioning operations in the deploy fixture.
-// Keep native state, Access, random values, dependencies, policy and close providers.
+// Keep native state, Access, Email Sending, random values, dependencies and close providers.
 const syntheticDeploy = `const fixture = (resource, create, lookup) => Layer.succeed(resource.Provider, {
     list: () => Effect.succeed([]),
     read: () => Effect.succeed(undefined),
@@ -223,7 +233,6 @@ const syntheticDeploy = `const fixture = (resource, create, lookup) => Layer.suc
   })
   const simulated = [
     fixture(Cloudflare.Access.IdentityProvider, undefined, () => Effect.succeed({identityProviderId:'test-idp'})),
-    fixture(Cloudflare.Email.SendingSubdomain, news => ({ ...news, subdomainId:'mail-id' })),
     fixture(Cloudflare.Workers.Worker, news => ({
       workerName:news.name,workerId:'worker-id',accountId:target.accountId,url:'https://'+hostname,
     })),
@@ -843,6 +852,31 @@ describe('Alchemy native lifecycle', () => {
 
     expect([stale.status, stale.requests]).toStrictEqual([1, []])
     expect(stale.output).toContain('Unexpected application secret')
+  }, 20_000)
+
+  it('refuses to retarget Email Sending after the recorded subdomain is replaced', () => {
+    const test = fixture({ worker: 'affect', workerPresent: false, prod: {} })
+    const first = test.run('production', productionEmail)
+    expect(first.status).toBe(0)
+
+    const prod = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.JsonObject))(
+      test.data()['prod'],
+    )
+
+    const mail = prod['Mail']
+
+    test.update({
+      foreignMail: true,
+      prod: { ...prod, Mail: { ...mail, status: 'updating', old: mail ?? {} } },
+    })
+
+    const retry = test.run('production', productionEmail)
+    expect([retry.status, retry.changes]).toStrictEqual([1, []])
+    expect(retry.requests).toContainEqual(
+      expect.stringContaining('/email/sending/subdomains/mail-id'),
+    )
+    expect(retry.output).toContain('unowned Alchemy state')
+    expect(retry.output).not.toContain('foreign-mail-id')
   }, 20_000)
 
   it('protects all production resources and persists protection even on an unchanged plan', () => {
