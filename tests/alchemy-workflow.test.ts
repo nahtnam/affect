@@ -56,7 +56,7 @@ describe('Alchemy workflow', () => {
 
     expect(mappedSecrets(production)).toStrictEqual([
       ...providers,
-      'CLOUDFLARE_EMAIL_TOKEN',
+      'APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN',
       'ALCHEMY_GITHUB_ADMIN_TOKEN',
       'AFFECT_PRODUCTION_APP_SECRETS',
     ])
@@ -67,7 +67,14 @@ describe('Alchemy workflow', () => {
     ])
     expect(mappedSecrets(close)).toStrictEqual(providers)
 
-    for (const name of [...providers, 'CLOUDFLARE_EMAIL_TOKEN', 'ALCHEMY_ACCESS_EMAILS']) {
+    const email = 'APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN'
+    expect(production).toContain(`${email}: ${expression(`secrets.${email}`)}`)
+    expect(matches(alchemy, /^ +.*CLOUDFLARE_EMAIL_TOKEN.*$/gmu)).toStrictEqual([
+      `${email}:`,
+      `${email}: ${expression(`inputs.stage == 'prod' && secrets.${email} || ''`)}`,
+    ])
+
+    for (const name of [...providers, 'ALCHEMY_ACCESS_EMAILS']) {
       expect(alchemy).toContain(`${name}: ${expression(`secrets.${name}`)}`)
     }
   })

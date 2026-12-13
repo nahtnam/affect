@@ -248,12 +248,24 @@ describe(readAlchemyAppBindings, () => {
     expect(Record.keys<string, string | undefined>(env)).toStrictEqual(['ALCHEMY_STAGE'])
   })
 
-  it('allows sixteen keys per stage and rejects a seventeenth for the selected stage', () => {
+  it.each([productionKey, fixture.APP_LABEL, fixture.APP_SHARED])(
+    'reserves the built-in email token before stage selection (%#)',
+    (declaration) => {
+      const invalid = readFrom({ APP_CLOUDFLARE_EMAIL_TOKEN: declaration })
+
+      expect(() => invalid({ AFFECT_APP_SLOT_KEYS: mapping() })).toThrow(
+        'APP_CLOUDFLARE_EMAIL_TOKEN is reserved',
+      )
+    },
+  )
+
+  it('allows sixteen custom keys alongside production email and rejects a seventeenth', () => {
     const names = Arr.makeBy(16, (index) => `KEY_${index}`)
     const keys = Record.fromIterableWith(names, (name) => [`APP_${name}`, productionKey])
     const inputs = Record.fromIterableWith(names, (name) => [`APP_${name}`, 'fixture-value'])
 
     const env = {
+      APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN: 'fixture-production-token',
       AFFECT_APP_SLOT_KEYS: mapping(...names),
       ...Record.fromIterableWith(Arr.range(0, 15), (index) => [
         `APP_SECRET_${String.padStart(2, '0')(`${index}`)}`,
@@ -262,7 +274,9 @@ describe(readAlchemyAppBindings, () => {
     }
 
     const full = readFrom({ ...keys, APP_LABEL: fixture.APP_LABEL })
-    expect(full({ ...env })).toStrictEqual({ convex: inputs, worker: {} })
+    const production = { ...env }
+    expect(full(production)).toStrictEqual({ convex: inputs, worker: {} })
+    expect(alchemyEmailToken(production)).toStrictEqual(productionEmail.token)
 
     const overflow = readFrom({ ...keys, APP_OVERFLOW: productionKey })
     expect(() => overflow({ ...env })).toThrow('16 application secrets allowed for production')
@@ -334,7 +348,7 @@ describe(readAlchemyAppBindings, () => {
 describe('Alchemy application inputs', () => {
   it('disables app email in previews even if a production delivery token is available', () => {
     const settings = readAlchemyEnv({
-      env: { CLOUDFLARE_EMAIL_TOKEN: 'fixture-production-token' },
+      env: { APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN: 'fixture-production-token' },
       production: false,
     })
 
@@ -346,12 +360,12 @@ describe('Alchemy application inputs', () => {
   })
 
   it('requires a nonblank production email token and redacts its value', () => {
-    expect(() => alchemyEmailToken({ CLOUDFLARE_EMAIL_TOKEN: '  ' })).toThrow(
-      'CLOUDFLARE_EMAIL_TOKEN',
+    expect(() => alchemyEmailToken({ APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN: '  ' })).toThrow(
+      'APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN',
     )
-    expect(alchemyEmailToken({ CLOUDFLARE_EMAIL_TOKEN: 'fixture-production-token' })).toStrictEqual(
-      productionEmail.token,
-    )
+    expect(
+      alchemyEmailToken({ APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN: 'fixture-production-token' }),
+    ).toStrictEqual(productionEmail.token)
   })
 
   it('requires the PostHog settings as a pair', () => {

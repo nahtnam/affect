@@ -15,7 +15,7 @@ on:
         required: true
       ALCHEMY_CONVEX_ACCESS_TOKEN:
         required: true
-      CLOUDFLARE_EMAIL_TOKEN:
+      APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN:
         required: false
       ALCHEMY_GITHUB_ADMIN_TOKEN:
         required: false
@@ -109,7 +109,7 @@ jobs:
           ALCHEMY_CLOUDFLARE_ACCOUNT_ID: ${{ vars.ALCHEMY_CLOUDFLARE_ACCOUNT_ID }}
           ALCHEMY_CLOUDFLARE_API_TOKEN: ${{ secrets.ALCHEMY_CLOUDFLARE_API_TOKEN }}
           ALCHEMY_CONVEX_ACCESS_TOKEN: ${{ secrets.ALCHEMY_CONVEX_ACCESS_TOKEN }}
-          CLOUDFLARE_EMAIL_TOKEN: ${{ secrets.CLOUDFLARE_EMAIL_TOKEN }}
+          APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN: ${{ inputs.stage == 'prod' && secrets.APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN || '' }}
           EMAIL_FROM_NAME: ${{ vars.EMAIL_FROM_NAME }}
           ALCHEMY_ACCESS_EMAILS: ${{ secrets.ALCHEMY_ACCESS_EMAILS }}
           PUBLIC_PREVIEW: ${{ inputs.stage != 'prod' && vars[format('PUBLIC_PREVIEW_PR_{0}', github.event.number)] || '' }}

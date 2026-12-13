@@ -56,7 +56,7 @@ jobs:
     secrets:
       ALCHEMY_CLOUDFLARE_API_TOKEN: ${{ secrets.ALCHEMY_CLOUDFLARE_API_TOKEN }}
       ALCHEMY_CONVEX_ACCESS_TOKEN: ${{ secrets.ALCHEMY_CONVEX_ACCESS_TOKEN }}
-      CLOUDFLARE_EMAIL_TOKEN: ${{ secrets.CLOUDFLARE_EMAIL_TOKEN }}
+      APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN: ${{ secrets.APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN }}
       ALCHEMY_GITHUB_ADMIN_TOKEN: ${{ secrets.ALCHEMY_GITHUB_ADMIN_TOKEN }}
       AFFECT_LEGACY_CONFIG: ${{ secrets.AFFECT_PRODUCTION_APP_SECRETS != '' && 'present' || '' }}
       APP_SECRET_00: ${{ needs.check.outputs.keys && fromJSON(needs.check.outputs.keys)[0] && secrets[format('APP_PRODUCTION_{0}', fromJSON(needs.check.outputs.keys)[0])] || '' }}

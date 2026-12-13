@@ -39,7 +39,7 @@ const inputs = {
     requirement: 'be a nonblank PostHog project key without control characters',
   },
   productionToken: {
-    name: 'CLOUDFLARE_EMAIL_TOKEN',
+    name: 'APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN',
     schema: emailToken,
     requirement: 'be a nonblank Email Sending token without control characters',
   },

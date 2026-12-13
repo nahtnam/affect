@@ -63,6 +63,19 @@ delete env['ALCHEMY_CLOUDFLARE_API_TOKEN']
 
 delete env['ALCHEMY_CONVEX_ACCESS_TOKEN']
 
+// Discard the retired input even when inherited from the caller.
+delete env['CLOUDFLARE_EMAIL_TOKEN']
+
+const emailToken = target.production ? alchemyEmailToken(env) : undefined
+
+delete env['APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN']
+
+if (emailToken !== undefined && Redacted.value(emailToken) === cloudflare) {
+  throw new Error(
+    'Use a separate APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN for production email delivery.',
+  )
+}
+
 const optionalSetting = (name: string) => (env[name] === '' ? undefined : env[name])
 
 const settings = request.close
@@ -83,14 +96,6 @@ const bindings = request.close
       legacyDeclarationExists: await file(new URL('.affect/env.json', import.meta.url)).exists(),
       production: target.production,
     })
-
-const emailToken = target.production ? alchemyEmailToken(env) : undefined
-
-delete env['CLOUDFLARE_EMAIL_TOKEN']
-
-if (emailToken !== undefined && Redacted.value(emailToken) === cloudflare) {
-  throw new Error('Use a separate CLOUDFLARE_EMAIL_TOKEN for production email delivery.')
-}
 
 // Run this entry directly to validate inputs without loading state or calling providers.
 // The native Alchemy CLI imports the module to deploy or destroy the stack.

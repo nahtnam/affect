@@ -16,6 +16,10 @@ export const appEnvEntries = (definitions: Record<string, AppSecret>) => {
   const entries = Record.toEntries(definitions)
 
   for (const [name, definition] of entries) {
+    if (name === 'APP_CLOUDFLARE_EMAIL_TOKEN') {
+      throw new Error('APP_CLOUDFLARE_EMAIL_TOKEN is reserved for production email delivery.')
+    }
+
     if (!Schema.is(key)(name)) {
       throw new Error(
         'Use APP_ followed by uppercase letters, numbers or underscores in app-env.ts.',
