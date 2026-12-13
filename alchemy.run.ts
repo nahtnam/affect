@@ -97,6 +97,18 @@ const bindings = request.close
       production: target.production,
     })
 
+const verifyClosure = request.close
+  ? readApi({ origin: 'https://api.github.com', token: token('GH_TOKEN') })(request.path).pipe(
+      Effect.flatMap((live) =>
+        live.status === 200 && request.current(live.body)
+          ? Effect.void
+          : Effect.die(new Error('The pull request no longer matches this closure.')),
+      ),
+    )
+  : undefined
+
+delete env['GH_TOKEN']
+
 // Run this entry directly to validate inputs without loading state or calling providers.
 // The native Alchemy CLI imports the module to deploy or destroy the stack.
 if (import.meta.main) {
@@ -114,18 +126,6 @@ const readAccount = readApi({
   origin: `https://api.cloudflare.com/client/v4/accounts/${target.accountId}`,
   token: cloudflare,
 })
-
-const verifyClosure = request.close
-  ? readApi({ origin: 'https://api.github.com', token: token('GH_TOKEN') })(request.path).pipe(
-      Effect.flatMap((live) =>
-        live.status === 200 && request.current(live.body)
-          ? Effect.void
-          : Effect.die(new Error('The pull request no longer matches this closure.')),
-      ),
-    )
-  : undefined
-
-delete env['GH_TOKEN']
 
 if (verifyClosure !== undefined) {
   await Effect.runPromise(verifyClosure)
@@ -226,6 +226,12 @@ const verifyWorkerIngress = Effect.fnUntraced(
     }
 
     if (absent) {
+      const response = yield* readAccount(`workers/scripts/${target.worker}/settings`)
+
+      if (!workerAbsent(response)) {
+        throw new Error('Cloudflare could not confirm whether the Worker exists.')
+      }
+
       return yield* Effect.undefined
     }
 
@@ -412,14 +418,9 @@ export default Alchemy.Stack(
   {
     providers: target.production
       ? providers
-      : previewProviders({
-          close: request.close,
-          readAccount,
-          readConvex,
-          worker: target.worker,
-          hostname,
-          stage: target.stage,
-        }).pipe(Layer.provideMerge(providers)),
+      : previewProviders({ readAccount, worker: target.worker, close: request.close }).pipe(
+          Layer.provideMerge(providers),
+        ),
     state: checkedState({
       target,
       teamId,

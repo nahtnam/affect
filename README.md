@@ -149,11 +149,26 @@ gh secret set APP_PRODUCTION_SERVICE_KEY --repo OWNER/harbor-pine
 gh secret set APP_PREVIEW_SERVICE_KEY --repo OWNER/harbor-pine
 ```
 
-Convex validators are derived automatically. The checked declaration names up to 16 custom secrets per stage. The built-in production email secret uses a separate input. GitHub maps those names at the reusable workflow call, and the called runner reads the explicitly mapped inputs. A new key needs no workflow or second schema edit. Missing required values and values that fail validation stop deployment before state setup. Optional values may be omitted. To rotate, replace the named secret and start a new eligible run for each affected deployment. [Explicit secret mappings in reusable workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idsecrets)
+Add one named mapping per participating stage in [check.yml](.github/workflows/check.yml). The `&production-inputs` map is reused for production validation and deployment. The `Deploy preview` step has its own map.
 
-Use `appSecret('APP_SERVICE_KEY')` from `convex/env.ts` on the Convex side. In Worker server-only code, read `process.env['APP_SERVICE_KEY']` through the stack’s Node.js compatibility setting. [Cloudflare Worker secret bindings](https://developers.cloudflare.com/workers/configuration/secrets/)
+```yaml
+# Under &production-inputs
+APP_SERVICE_KEY: ${{ secrets.APP_PRODUCTION_SERVICE_KEY }}
+# Under Deploy preview
+APP_SERVICE_KEY: ${{ secrets.APP_PREVIEW_SERVICE_KEY }}
+```
 
-When migrating, move declarations out of `.affect/env.json`, remove that file and replace the old `AFFECT_PRODUCTION_APP_SECRETS` and `AFFECT_PREVIEW_APP_SECRETS` bundles with individual secrets. The legacy file or a nonempty bundle for the selected stage blocks deployment.
+Convex validators are derived from `app-env.ts`. The workflow passes each named input only to its stage, and the stack validates all required values before contacting providers. The built-in production email token keeps its separate mapping. To rotate a value, replace its GitHub secret and start a new run for that stage.
+
+Use `appSecret('APP_SERVICE_KEY')` from `convex/env.ts` on the Convex side. In a Worker `.server.ts` file, import the Node-compatible environment. [Cloudflare Worker secret bindings](https://developers.cloudflare.com/workers/configuration/secrets/)
+
+```ts
+import { env as runtimeEnv } from 'node:process'
+
+export const readServiceKey = () => runtimeEnv['APP_SERVICE_KEY']
+```
+
+Keep these values in server-only code. When upgrading from the numbered mapping, keep the existing named GitHub secrets and add the lines above for your declared keys. If upgrading from `.affect/env.json`, move the declarations and delete that file. Replace the legacy `AFFECT_PRODUCTION_APP_SECRETS` and `AFFECT_PREVIEW_APP_SECRETS` bundles with individual secrets.
 
 #### Share and retire a preview
 
@@ -167,11 +182,11 @@ gh variable set PUBLIC_PREVIEW_PR_12 --body true --repo OWNER/harbor-pine
 
 To restore Access, set it to `false` and successfully redeploy that PR. Remove a closed PR's variable before reopening it if it should be private. Verify access after each change, especially following a failed run. Preview Worker HTML carries the best-effort `X-Robots-Tag: noindex` crawler hint.
 
-A delivered close or merge event for a qualifying human-authored PR runs the trusted `main` workflow, even when an app closes it. It shares the PR deployment queue, checks the live closure before planning and again before the first deletion checkpoint, and targets only that stage’s recorded Worker, Access application, Convex preview and auth secret. It keeps Access until Worker absence is confirmed. Reopening before that checkpoint blocks teardown. Reopening after successful teardown creates a new preview. If a partial teardown blocks the reopened deployment, close the PR again, wait for teardown to succeed, then reopen it. Closing can permanently remove preview data.
+Closing or merging an eligible PR runs `alchemy destroy` from the trusted `main` workflow. It shares the preview's queue, confirms the PR is still closed, and verifies the recorded resource identities before native Alchemy plans the teardown. A reopen during planning or teardown can race the close. The Worker must be gone before Access is removed. Closing can permanently remove preview data.
 
-After a failed first deploy, retry the same stage. Alchemy checks interrupted creates before resuming. If a close job reports a missing Actions setting, restore that setting and rerun the job for the same closure. Without a recorded ID, cleanup requires confirmed absence or a Worker whose ownership tags and live ID match. If an Access app or Convex preview exists without a recorded ID, verify its identity and reconcile the stage manually. Do not adopt by name.
+For a transient provider or credential error, fix the reported cause and rerun the failed job for that same stage. If the PR reopened during cleanup, close it again and let cleanup finish before reopening it. For an interrupted create, a pending replacement or a resource mismatch, ask an agent to compare the reported stack and stage with the Cloudflare and Convex resource IDs. Verify ownership before approving a repair. The workflow stops on ambiguous state and never adopts resources by name.
 
-A missing close event (including a suppressed automation event), a disabled workflow or a PR closed before this workflow reached `main` needs separate inspection. There is no backfill. Missing or outdated shared state requires production attention first. Unknown ownership, unrecognized state, pending replacement or a legacy per-PR project requires manual reconciliation.
+A disabled workflow or a missed close event leaves no run to retry. Inspect that stage before clearing `appDomain` or retiring the app. There is no automatic backfill.
 
 ## Current root commands
 

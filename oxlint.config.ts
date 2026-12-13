@@ -39,8 +39,8 @@ export default defineConfig({
   },
   overrides: [
     {
-      // The CI plan fixture runs a native subprocess with isolated inputs.
-      files: ['tests/alchemy-ci-apply.test.ts'],
+      // The deployment fixtures exercise native commands and parse workflow YAML with Bun.
+      files: ['tests/alchemy-ci-apply.test.ts', 'tests/alchemy-workflow.test.ts'],
       rules: {
         'effecttsgo/node-builtin-import': 'off',
       },

@@ -1,159 +1,143 @@
-import { Array, String } from 'effect'
+import { execFileSync } from 'node:child_process'
+import { Option, Order, Record, Schema, String } from 'effect'
+import { every, filter, findFirstIndex, fromIterable, map, sort } from 'effect/Array'
 import { describe, expect, it } from 'vitest'
-import alchemy from '../.github/workflows/alchemy.yml?raw'
-import workflow from '../.github/workflows/check.yml?raw'
+import workflowSource from '../.github/workflows/check.yml?raw'
 
-const [checks, production = '', preview = '', close = ''] = String.split(
-  workflow,
-  /^ {2}(?:deploy|deploy-preview|destroy-preview):$/mu,
+const envSchema = Schema.Record(Schema.String, Schema.String)
+
+const job = Schema.Struct({
+  if: Schema.optional(Schema.String),
+  needs: Schema.optional(Schema.String),
+  steps: Schema.Array(
+    Schema.Struct({
+      name: Schema.optional(Schema.String),
+      run: Schema.optional(Schema.String),
+      uses: Schema.optional(Schema.String),
+      if: Schema.optional(Schema.String),
+      id: Schema.optional(Schema.String),
+      env: Schema.optional(envSchema),
+    }),
+  ),
+})
+
+const workflowSchema = Schema.fromJsonString(
+  Schema.Struct({
+    concurrency: Schema.Struct({ group: Schema.String, queue: Schema.String }),
+    jobs: Schema.Struct({
+      check: job,
+      'production-inputs': job,
+      repository: job,
+      deploy: job,
+      'deploy-preview': job,
+      'destroy-preview': job,
+    }),
+  }),
 )
 
-const expression = (body: string) => `\${{ ${body} }}`
+const workflow = Schema.decodeSync(workflowSchema)(
+  execFileSync(
+    'bun',
+    ['--no-env-file', '-e', 'console.log(JSON.stringify(Bun.YAML.parse(await Bun.stdin.text())))'],
+    { input: workflowSource, encoding: 'utf-8' },
+  ),
+)
 
-const matches = (source: string, pattern: RegExp) =>
-  Array.map(Array.fromIterable(String.matchAll(pattern)(source)), ([value]) => String.trim(value))
+const {
+  check,
+  repository,
+  deploy,
+  'deploy-preview': preview,
+  'destroy-preview': close,
+} = workflow.jobs
 
-const mappedSecrets = (job: string) => matches(job, /(?<=secrets\.)\w+/gu)
+const validate = workflow.jobs['production-inputs']
+
+const expression = (name: string) => `\${{ secrets.${name} }}`
+const providerSecrets = ['ALCHEMY_CLOUDFLARE_API_TOKEN', 'ALCHEMY_CONVEX_ACCESS_TOKEN']
+const email = 'APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN'
+
+const stringify = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown))
+
+const secretRefs = (runner: typeof check) =>
+  map(fromIterable(String.matchAll(/secrets\.(?<secret>\w+)/gu)(stringify(runner))), (match) =>
+    Option.getOrThrow(Option.fromNullishOr(match.groups?.['secret'])),
+  )
 
 describe('Alchemy workflow', () => {
+  it('runs checks without secret references', () => {
+    expect(secretRefs(check)).toStrictEqual([])
+    expect(workflowSource).not.toMatch(/toJSON\(secrets|secrets\[|secrets:\s*inherit/iu)
+  })
+
+  it('validates and deploys with the same production mappings', () => {
+    expect(validate.needs).toBe('check')
+    expect(validate.if).toContain("github.event_name == 'push'")
+    expect(validate.steps.at(-1)?.run).toMatch(/^bun --no-env-file alchemy\.run\.ts deploy\b/u)
+    expect(deploy.steps.at(-1)?.env).toStrictEqual(validate.steps.at(-1)?.env)
+    expect(deploy.steps.at(-1)?.run).toMatch(/^bunx --no-install alchemy deploy\b/u)
+  })
+
   it.each([
-    ['PRODUCTION', production, 'prod'],
-    ['PREVIEW', preview, `pr-${expression('github.event.number')}`],
+    ['PRODUCTION', deploy, [email, 'AFFECT_PRODUCTION_APP_SECRETS']],
+    ['PREVIEW', preview, ['ALCHEMY_ACCESS_EMAILS', 'AFFECT_PREVIEW_APP_SECRETS']],
   ] as const)(
-    'passes only checked %s keys through an explicit runnerless call',
-    (stage, job, stageName) => {
-      const expected = Array.map(Array.range(0, 15), (index) => {
-        const key = `fromJSON(needs.check.outputs.keys)[${index}]`
-        const slot = String.padStart(2, '0')(`${index}`)
-        const lookup = `needs.check.outputs.keys && ${key} && secrets[format('APP_${stage}_{0}', ${key})] || ''`
+    'maps only named %s app inputs and its provider credentials',
+    (stage, runner, extra) => {
+      const env = runner.steps.at(-1)?.env ?? {}
 
-        return `APP_SECRET_${slot}: ${expression(lookup)}`
-      })
+      const custom = filter(
+        Record.keys(env),
+        (name) => String.startsWith('APP_')(name) && name !== email,
+      )
 
-      expect(job).toContain(`stage: ${stageName}`)
-      expect(job).toMatch(/needs: check.*uses: \.\/\.github\/workflows\/alchemy\.yml.*secrets:/su)
-      expect(job).not.toMatch(/runs-on:|steps:|secrets: inherit/u)
-      expect(job).toContain(`keys: ${expression('needs.check.outputs.keys')}`)
-      expect(matches(job, /^ +APP_SECRET_\d+: .*$/gmu)).toStrictEqual(expected)
+      const customSecrets = map(custom, (name) => `APP_${stage}_${String.slice(4)(name)}`)
+
+      expect(map(custom, (name) => env[name])).toStrictEqual(map(customSecrets, expression))
+      expect(sort(secretRefs(runner), Order.String)).toStrictEqual(
+        sort([...providerSecrets, ...extra, ...customSecrets], Order.String),
+      )
     },
   )
 
-  it('keeps dynamic secret references out of runner jobs and uses static callee IDs', () => {
-    expect(checks).not.toMatch(/\bsecrets\b/u)
-    expect(alchemy).not.toMatch(/secrets\[|toJSON\(secrets/iu)
-    expect(workflow).not.toMatch(/toJSON\(secrets|secrets:\s*inherit/iu)
-    expect(matches(alchemy, /^ +APP_SECRET_\d+: \$.*$/gmu)).toStrictEqual(
-      Array.map(Array.range(0, 15), (index) => {
-        const slot = `APP_SECRET_${String.padStart(2, '0')(`${index}`)}`
-
-        return `${slot}: ${expression(`secrets.${slot}`)}`
-      }),
-    )
+  it('keeps GitHub administration on its own checkout-free runner', () => {
+    expect(repository.needs).toBe('production-inputs')
+    expect(every(repository.steps, (step) => step.uses === undefined)).toBeTruthy()
+    expect(secretRefs(repository)).toStrictEqual(['ALCHEMY_GITHUB_ADMIN_TOKEN'])
+    expect(deploy.needs).toBe('repository')
   })
 
-  it('selects provisioning and runtime secrets by role without legacy fallbacks', () => {
-    const providers = ['ALCHEMY_CLOUDFLARE_API_TOKEN', 'ALCHEMY_CONVEX_ACCESS_TOKEN']
-
-    expect(mappedSecrets(production)).toStrictEqual([
-      ...providers,
-      'APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN',
-      'ALCHEMY_GITHUB_ADMIN_TOKEN',
-      'AFFECT_PRODUCTION_APP_SECRETS',
-    ])
-    expect(mappedSecrets(preview)).toStrictEqual([
-      ...providers,
-      'ALCHEMY_ACCESS_EMAILS',
-      'AFFECT_PREVIEW_APP_SECRETS',
-    ])
-    expect(mappedSecrets(close)).toStrictEqual(providers)
-
-    const email = 'APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN'
-    expect(production).toContain(`${email}: ${expression(`secrets.${email}`)}`)
-    expect(matches(alchemy, /^ +.*CLOUDFLARE_EMAIL_TOKEN.*$/gmu)).toStrictEqual([
-      `${email}:`,
-      `${email}: ${expression(`inputs.stage == 'prod' && secrets.${email} || ''`)}`,
-    ])
-
-    for (const name of [...providers, 'ALCHEMY_ACCESS_EMAILS']) {
-      expect(alchemy).toContain(`${name}: ${expression(`secrets.${name}`)}`)
-    }
+  it('requires a current same-repository writer before handing provider tokens to a preview', () => {
+    expect(preview.needs).toBe('check')
+    expect(preview.if).toContain("github.event_name == 'pull_request'")
+    expect(preview.if).toContain(
+      'github.event.pull_request.head.repo.id == github.event.repository.id',
+    )
+    expect(preview.steps[0]?.run).toMatch(
+      /\.head\.sha == \$head.*collaborators\/\$login\/permission/su,
+    )
+    expect(preview.steps.at(-1)?.if).toBe("steps.target.outputs.current == 'true'")
   })
 
-  it('maps only the selected account and optional app variables', () => {
-    expect(alchemy).toContain(
-      `ALCHEMY_CLOUDFLARE_ACCOUNT_ID: ${expression('vars.ALCHEMY_CLOUDFLARE_ACCOUNT_ID')}`,
+  it('queues trusted closes with their previews and skips checks-only provisioning', () => {
+    expect(workflow.concurrency.queue).toBe('max')
+    expect(workflow.concurrency.group).toContain(
+      "format('affect-preview-{0}', github.event.pull_request.number)",
+    )
+    expect(close.if).toContain("github.event_name == 'pull_request_target'")
+    const configuration = findFirstIndex(close.steps, (step) => step.id === 'target')
+
+    const install = findFirstIndex(close.steps, (step) =>
+      String.startsWith('bun install')(step.run ?? ''),
     )
 
-    expect(alchemy).toContain(`EMAIL_FROM_NAME: ${expression('vars.EMAIL_FROM_NAME')}`)
-
-    for (const key of ['HOST', 'KEY']) {
-      expect(alchemy).toContain(
-        `POSTHOG_${key}: ${expression(`vars[format('{0}_POSTHOG_${key}', inputs.stage == 'prod' && 'PRODUCTION' || 'PREVIEW')]`)}`,
-      )
-    }
-
-    expect(alchemy).not.toMatch(
-      /vars\.AFFECT_|secrets\.(?:CLOUDFLARE_API_TOKEN|CONVEX_ACCESS_TOKEN|AFFECT_(?!LEGACY_CONFIG))/u,
-    )
+    expect(Option.getOrThrow(configuration)).toBeLessThan(Option.getOrThrow(install))
+    expect(close.steps.at(-1)?.if).toBe("steps.target.outputs.current == 'true'")
   })
 
-  it('keeps both deployment actions on the guarded native CLI', () => {
-    expect(matches(alchemy, /^ +run: bunx --no-install alchemy .*$/gmu)).toStrictEqual([
-      'run: bunx --no-install alchemy deploy --no-input --yes --env-file /dev/null --stage "$ALCHEMY_STAGE"',
-      'run: bunx --no-install alchemy destroy --no-input --yes --env-file /dev/null --stage "$ALCHEMY_STAGE"',
-    ])
-  })
-
-  it('isolates repository administration after input validation and before deployment', () => {
-    const [validate, repo = '', deploy = ''] = String.split(
-      alchemy,
-      /^ {2}(?:repository|deploy):$/mu,
-    )
-
-    expect(validate).toContain('run: bun --no-env-file alchemy.run.ts deploy')
-    expect(repo).toMatch(
-      /needs: production-inputs.*steps:.*ALCHEMY_GITHUB_ADMIN_TOKEN.*--method PUT.*--method PATCH/su,
-    )
-    expect(repo).not.toMatch(/checkout|setup-bun|bun(?:x)? /u)
-    expect(deploy).toMatch(
-      /needs: repository.*inputs\.stage != 'prod' \|\| needs\.repository\.outputs\.configured == 'true'/su,
-    )
-    expect(deploy).not.toContain('ALCHEMY_GITHUB_ADMIN_TOKEN')
-  })
-
-  it('selects only the current PR visibility variable and excludes production credentials', () => {
-    expect(alchemy).toContain(
-      `PUBLIC_PREVIEW: ${expression("inputs.stage != 'prod' && vars[format('PUBLIC_PREVIEW_PR_{0}', github.event.number)] || ''")}`,
-    )
-    expect(preview).not.toMatch(/PRODUCTION|ADMIN_TOKEN|EMAIL_TOKEN/u)
-  })
-
-  it('allows an app to close a human-authored preview without letting it deploy one', () => {
-    expect(close).toContain("github.event.pull_request.user.type == 'User'")
-    expect(close).not.toMatch(/github\.(?:event\.sender|actor|triggering_actor)/u)
-    expect(preview).toContain("github.event.sender.type == 'User'")
-    expect(preview).toContain("!endsWith(github.actor, '[bot]')")
-    expect(preview).toContain("!endsWith(github.triggering_actor, '[bot]')")
-  })
-
-  it('uses the default branch and shared queue for trusted closes without app secrets', () => {
-    expect(checks).toMatch(
-      /pull_request_target:.*branches: \[main\].*types: \[closed\].*if: github\.event_name != 'pull_request_target'/su,
-    )
-    expect(alchemy).toContain(`ref: ${expression('github.sha')}`)
-    expect(close).toContain('github.event.pull_request.head.repo.id == github.event.repository.id')
-    expect(close).toMatch(/concurrency: \*preview-queue.*destroy: true/su)
-    expect(close).not.toContain('vars.ALCHEMY_CLOUDFLARE_ACCOUNT_ID')
-  })
-
-  it('checks trusted deployment configuration before installing or destroying a preview', () => {
-    const deploy = String.split(alchemy, /^ {2}deploy:$/mu)[1] ?? ''
-
-    expect(deploy).toMatch(
-      /\*checkout-main.*id: close.*if: inputs\.destroy.*appDomain.*\*install/su,
-    )
-    expect(deploy).toMatch(
-      /name: Destroy closed preview\s+if: steps\.close\.outputs\.configured == 'true'/u,
-    )
+  it('runs native destruction with only the stage provider tokens', () => {
+    expect(secretRefs(close)).toStrictEqual(providerSecrets)
+    expect(close.steps.at(-1)?.run).toMatch(/^bunx --no-install alchemy destroy\b/u)
+    expect(close.steps.at(-1)?.env?.['ALCHEMY_STAGE']).toBe(`pr-\${{ github.event.number }}`)
   })
 })

@@ -2,12 +2,9 @@ import type { ViteProps } from '@alchemy.run/cloudflare/Website'
 import type { InputProps } from 'alchemy/Input'
 import { fromEffect } from 'alchemy/Output'
 import { Array as Arr, Effect, Record, Redacted, Schema, SchemaGetter, String } from 'effect'
-import { filter, map } from 'effect/Array'
 import { env as processEnv, getBuiltinModule } from 'node:process'
 import { describe, expect, expectTypeOf, it, vi } from 'vitest'
-import { appEnv } from '../app-env'
 import type { AppSecret } from '../scripts/app-env-schema'
-import { appEnvEntries } from '../scripts/app-env-schema'
 import { convexValidators, publicEnv as publicKeys } from '../convex/envDefinition'
 import {
   alchemyBindings,
@@ -57,14 +54,10 @@ const fixture = {
   },
 } as const satisfies Record<string, AppSecret>
 
-const encode = Schema.encodeSync(Schema.fromJsonString(Schema.Array(Schema.String)))
-const mapping = (...names: string[]) => encode(Arr.makeBy(16, (index) => names[index] ?? ''))
-
-const productionSlots = (value?: string): NodeJS.ProcessEnv => ({
+const productionInputs = (value?: string): NodeJS.ProcessEnv => ({
   ALCHEMY_STAGE: 'prod',
-  AFFECT_APP_SLOT_KEYS: mapping('PRIVATE_API', 'SHARED'),
-  APP_SECRET_00: value,
-  APP_SECRET_01: '',
+  APP_PRIVATE_API: value,
+  APP_SHARED: '',
 })
 
 const readFrom = (declarations: Record<string, AppSecret>) => {
@@ -76,79 +69,46 @@ const readFrom = (declarations: Record<string, AppSecret>) => {
 
 const read = readFrom(fixture)
 
-const runMapping = (stage: string) => {
-  const fs = getBuiltinModule('node:fs')
-  const root = fs.mkdtempSync(`${getBuiltinModule('node:os').tmpdir()}/affect-slots-`)
-  const output = `${root}/output`
-
-  try {
-    fs.writeFileSync(output, 'existing=value\n')
-
-    const { status, stdout, stderr } = getBuiltinModule('node:child_process').spawnSync(
-      'bun',
-      ['--no-env-file', 'scripts/alchemy-env.ts'],
-      {
-        encoding: 'utf-8',
-        env: { PATH: processEnv['PATH'], ALCHEMY_STAGE: stage, GITHUB_OUTPUT: output },
-      },
-    )
-
-    return { status, stdout, stderr, contents: fs.readFileSync(output, 'utf-8') }
-  } finally {
-    fs.rmSync(root, { recursive: true })
-  }
-}
-
 describe(readAlchemyAppBindings, () => {
-  it.each(['prod', 'pr-12'])('appends only validated suffixes for %s', (stage) => {
-    const selected = stage === 'prod' ? 'production' : 'preview'
-
-    const entries = filter(appEnvEntries(appEnv), ([, { stages }]) =>
-      Arr.contains(stages, selected),
-    )
-
-    const keys = map(entries, ([name]) => String.slice(4)(name))
-
-    expect(runMapping(stage)).toStrictEqual({
-      status: 0,
-      stdout: '',
-      stderr: '',
-      contents: `existing=value\nkeys=${mapping(...keys)}\n`,
-    })
-  })
-
-  it('rejects an invalid stage without appending to GITHUB_OUTPUT', () => {
-    const result = runMapping('pr-0')
-
-    expect(result.status).toBe(1)
-    expect(result.stdout).toBe('')
-    expect(result.stderr).toContain('ALCHEMY_STAGE')
-    expect(result.contents).toBe('existing=value\n')
-  })
-
   it('decodes each rotation and sends only selected bindings to the declared runtimes', () => {
     const provider = { CLOUDFLARE_API_TOKEN: 'fixture-token', VITE_SITE_URL: outputs.origin }
-    const env = { ...productionSlots('  fixture-first  '), ...provider }
+    const env = { ...productionInputs('  fixture-first  '), ...provider }
 
     expect(read(env)).toStrictEqual({ convex: { APP_PRIVATE_API: 'fixture-first' }, worker: {} })
     expect(env).toStrictEqual({ ...provider, ALCHEMY_STAGE: 'prod' })
-    expect(read(productionSlots('fixture-second'))).toStrictEqual({
+    expect(read(productionInputs('fixture-second'))).toStrictEqual({
       convex: { APP_PRIVATE_API: 'fixture-second' },
       worker: {},
     })
-    expect(
-      read(
-        {
-          ALCHEMY_STAGE: 'pr-12',
-          AFFECT_APP_SLOT_KEYS: mapping('LABEL', 'SHARED'),
-          APP_SECRET_00: 'fixture-preview',
-          APP_SECRET_01: 'fixture-shared',
-        },
-        false,
-      ),
-    ).toStrictEqual({
+
+    const preview = {
+      ALCHEMY_STAGE: 'pr-12',
+      APP_SHARED: 'fixture-shared',
+      APP_LABEL: 'fixture-preview',
+    }
+
+    expect(read(preview, false)).toStrictEqual({
       convex: { APP_SHARED: 'fixture-shared' },
       worker: { APP_LABEL: 'fixture-preview', APP_SHARED: 'fixture-shared' },
+    })
+    expect(preview).toStrictEqual({ ALCHEMY_STAGE: 'pr-12' })
+  })
+
+  it('adds a key without shifting existing values and accepts more than sixteen names', () => {
+    const names = Arr.makeBy(24, (index) => `APP_KEY_${index}`)
+    const keys = Record.fromIterableWith(names, (name) => [name, productionKey])
+    const inputs = Record.fromIterableWith(names, (name) => [name, `fixture-${name}`])
+    const expanded = readFrom({ ...keys, ...fixture })
+    const env = { ...productionInputs('fixture-original'), ...inputs }
+
+    expect(expanded(env)).toStrictEqual({
+      convex: { ...inputs, APP_PRIVATE_API: 'fixture-original' },
+      worker: {},
+    })
+    expect(env).toStrictEqual({ ALCHEMY_STAGE: 'prod' })
+    expect(expanded({ APP_LABEL: 'fixture-preview' }, false)).toStrictEqual({
+      convex: {},
+      worker: { APP_LABEL: 'fixture-preview' },
     })
   })
 
@@ -165,22 +125,19 @@ describe(readAlchemyAppBindings, () => {
     expect(publicKeys).toStrictEqual(['VITE_SITE_URL', 'VITE_POSTHOG_HOST', 'VITE_POSTHOG_KEY'])
   })
 
-  it('accepts an empty declaration but still checks every slot and the mapping', () => {
+  it('accepts empty declarations and scrubs unused empty inputs', () => {
     const empty = readFrom({})
+    const env = { APP_UNUSED: '', APP_ANOTHER: undefined }
 
-    expect(empty({ AFFECT_APP_SLOT_KEYS: mapping() })).toStrictEqual({ convex: {}, worker: {} })
-    expect(() => empty({})).toThrow('AFFECT_APP_SLOT_KEYS')
-    expect(() =>
-      empty({ AFFECT_APP_SLOT_KEYS: mapping(), APP_SECRET_15: 'fixture-secret' }),
-    ).toThrow(/^Unexpected value in unused application secret slot APP_SECRET_15\.$/u)
+    expect(empty(env)).toStrictEqual({ convex: {}, worker: {} })
+    expect(env).toStrictEqual({})
+    expect(() => empty({ APP_UNUSED: 'fixture-private' })).toThrow('Unexpected application secret')
   })
 
   it('requires the correct stage secret and rejects supplied invalid optional values', () => {
-    expect(() => read(productionSlots())).toThrow('APP_PRODUCTION_PRIVATE_API')
-    expect(() =>
-      read({ AFFECT_APP_SLOT_KEYS: mapping('LABEL', 'SHARED'), APP_SECRET_00: '' }, false),
-    ).toThrow('APP_PREVIEW_LABEL')
-    expect(() => read({ ...productionSlots('fixture-good'), APP_SECRET_01: '   ' })).toThrow(
+    expect(() => read(productionInputs())).toThrow('APP_PRODUCTION_PRIVATE_API')
+    expect(() => read({ APP_LABEL: '' }, false)).toThrow('APP_PREVIEW_LABEL')
+    expect(() => read({ ...productionInputs('fixture-good'), APP_SHARED: '   ' })).toThrow(
       'APP_PRODUCTION_SHARED',
     )
   })
@@ -193,7 +150,7 @@ describe(readAlchemyAppBindings, () => {
     'fixture-\u2028',
     'fixture-\u2029',
   ])('rejects bad input before normalization without exposing it (%#)', (value) => {
-    const env = productionSlots(value)
+    const env = productionInputs(value)
 
     expect(() => read(env)).toThrow(
       /^APP_PRODUCTION_PRIVATE_API must be a nonblank single line matching its schema in app-env\.ts\.$/u,
@@ -217,100 +174,108 @@ describe(readAlchemyAppBindings, () => {
     ]) {
       const invalid = readFrom({ ...fixture, APP_PRIVATE_API: { ...productionKey, schema } })
 
-      expect(() => invalid(productionSlots('fixture-private'))).toThrow(
+      expect(() => invalid(productionInputs('fixture-private'))).toThrow(
         /^APP_PRODUCTION_PRIVATE_API must be a nonblank single line matching its schema in app-env\.ts\.$/u,
       )
     }
   })
 
   it('checks UTF-8 bytes for every declared consumer', () => {
-    expect(() => read(productionSlots(`fixture-${String.repeat(4096)('é')}`))).toThrow(
+    expect(() => read(productionInputs(`fixture-${String.repeat(4096)('é')}`))).toThrow(
       'convex binding size limit',
     )
     expect(() =>
-      read({ ...productionSlots('fixture-ok'), APP_SECRET_01: String.repeat(2501)('é') }),
+      read({ ...productionInputs('fixture-ok'), APP_SHARED: String.repeat(2501)('é') }),
     ).toThrow('worker binding size limit')
   })
 
   it.each([
-    { AFFECT_APP_SLOT_KEYS: mapping('SHARED', 'PRIVATE_API') },
-    { AFFECT_APP_SLOT_KEYS: mapping('LABEL', 'SHARED') },
-    { AFFECT_APP_SLOT_KEYS: '["PRIVATE_API","SHARED"]' },
-    { AFFECT_APP_SLOT_KEYS: 'fixture-not-json' },
-    { APP_SECRET_15: 'fixture-secret' },
-    { APP_SECRET_16: 'fixture-secret' },
-    { ALCHEMY_STAGE: 'pr-12' },
-    { ALCHEMY_STAGE: 'production' },
-  ])('fails closed and scrubs all slots on mapping, stage or capacity errors (%#)', (overrides) => {
-    const env = { ...productionSlots('fixture-secret'), ...overrides }
+    { APP_UNKNOWN: 'fixture-private' },
+    { APP_lowercase: 'fixture-private' },
+    { APP_PRODUCTION_PRIVATE_API: 'fixture-private' },
+    { APP_PREVIEW_LABEL: 'fixture-private' },
+    { APP_LABEL: 'fixture-private' },
+    { APP_UNKNOWN: '   ' },
+  ])('rejects and scrubs undeclared or wrong-stage inputs without echoing them (%#)', (extra) => {
+    const env = { ...productionInputs('fixture-good'), ...extra, APP_SHARED: 'fixture-shared' }
 
-    expect(() => read(env)).toThrow(/^(?:AFFECT_APP_SLOT_KEYS|Unexpected|(?:Set )?ALCHEMY_STAGE)/u)
-    expect(Record.keys<string, string | undefined>(env)).toStrictEqual(['ALCHEMY_STAGE'])
+    expect(() => read(env)).toThrow(
+      /^Unexpected application secret\. Check the production workflow mappings against app-env\.ts\.$/u,
+    )
+    expect(env).toStrictEqual({ ALCHEMY_STAGE: 'prod' })
+  })
+
+  it('rejects production-only values alongside valid preview inputs', () => {
+    const env = {
+      ALCHEMY_STAGE: 'pr-12',
+      APP_LABEL: 'fixture-preview',
+      APP_PRIVATE_API: 'fixture-private',
+    }
+
+    expect(() => read(env, false)).toThrow('Unexpected application secret')
+    expect(env).toStrictEqual({ ALCHEMY_STAGE: 'pr-12' })
+  })
+
+  it.each(['pr-12', 'pr-0', 'production', ''])(
+    'scrubs inputs on a stage mismatch or invalid stage (%#)',
+    (stage) => {
+      const env = { ...productionInputs('fixture-private'), ALCHEMY_STAGE: stage }
+
+      expect(() => read(env)).toThrow(/^(?:Set )?ALCHEMY_STAGE/u)
+      expect(env).toStrictEqual({ ALCHEMY_STAGE: stage })
+    },
+  )
+
+  it('aborts if it cannot clear a mapped input and still scrubs the others', () => {
+    const env = productionInputs('fixture-private')
+    Object.defineProperty(env, 'APP_PRIVATE_API', { configurable: false })
+
+    expect(() => read(env)).toThrow('Could not clear application secrets')
+    expect(env).not.toHaveProperty('APP_SHARED')
   })
 
   it.each([productionKey, fixture.APP_LABEL, fixture.APP_SHARED])(
     'reserves the built-in email token before stage selection (%#)',
     (declaration) => {
-      const invalid = readFrom({ APP_CLOUDFLARE_EMAIL_TOKEN: declaration })
+      for (const name of ['APP_CLOUDFLARE_EMAIL_TOKEN', 'APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN']) {
+        const invalid = readFrom({ [name]: declaration })
+        const env = productionInputs('fixture-private')
 
-      expect(() => invalid({ AFFECT_APP_SLOT_KEYS: mapping() })).toThrow(
-        'APP_CLOUDFLARE_EMAIL_TOKEN is reserved',
-      )
+        expect(() => invalid(env)).toThrow(`${name} is reserved`)
+        expect(env).toStrictEqual({ ALCHEMY_STAGE: 'prod' })
+      }
     },
   )
-
-  it('allows sixteen custom keys alongside production email and rejects a seventeenth', () => {
-    const names = Arr.makeBy(16, (index) => `KEY_${index}`)
-    const keys = Record.fromIterableWith(names, (name) => [`APP_${name}`, productionKey])
-    const inputs = Record.fromIterableWith(names, (name) => [`APP_${name}`, 'fixture-value'])
-
-    const env = {
-      APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN: 'fixture-production-token',
-      AFFECT_APP_SLOT_KEYS: mapping(...names),
-      ...Record.fromIterableWith(Arr.range(0, 15), (index) => [
-        `APP_SECRET_${String.padStart(2, '0')(`${index}`)}`,
-        'fixture-value',
-      ]),
-    }
-
-    const full = readFrom({ ...keys, APP_LABEL: fixture.APP_LABEL })
-    const production = { ...env }
-    expect(full(production)).toStrictEqual({ convex: inputs, worker: {} })
-    expect(alchemyEmailToken(production)).toStrictEqual(productionEmail.token)
-
-    const overflow = readFrom({ ...keys, APP_OVERFLOW: productionKey })
-    expect(() => overflow({ ...env })).toThrow('16 application secrets allowed for production')
-    expect(overflow({ AFFECT_APP_SLOT_KEYS: mapping() }, false)).toStrictEqual({
-      convex: {},
-      worker: {},
-    })
-  })
 
   it.each(['VITE_API_KEY', 'CLOUDFLARE_API_TOKEN', 'APP_lowercase', 'APP_'])(
     'rejects non-application key %s before reading a binding',
     (name) => {
       const invalid = readFrom({ [name]: productionKey })
 
-      expect(() => invalid(productionSlots('fixture-secret'))).toThrow('app-env.ts')
+      expect(() => invalid(productionInputs('fixture-secret'))).toThrow('app-env.ts')
     },
   )
 
   it('rejects duplicate stages', () => {
     const invalid = readFrom({ APP_API: { ...productionKey, stages: ['preview', 'preview'] } })
 
-    expect(() => invalid(productionSlots('fixture-secret'))).toThrow('app-env.ts')
+    expect(() => invalid(productionInputs('fixture-secret'))).toThrow('app-env.ts')
   })
 
   it('requires migration of the legacy file or aggregate secret', () => {
-    const env = productionSlots('fixture-secret')
+    const env = productionInputs('fixture-secret')
 
     expect(() =>
-      readAlchemyAppBindings({ env: { ...env }, production: true, legacyDeclarationExists: true }),
+      readAlchemyAppBindings({ env, production: true, legacyDeclarationExists: true }),
     ).toThrow('Move .affect/env.json')
-    expect(() => read({ ...env, AFFECT_HAS_LEGACY_APP_SECRETS: 'true' })).toThrow(
+    expect(env).toStrictEqual({ ALCHEMY_STAGE: 'prod' })
+    expect(() => read({ AFFECT_HAS_LEGACY_APP_SECRETS: 'true' })).toThrow(
       'individual APP_PRODUCTION_* or APP_PREVIEW_*',
     )
-    expect(() => read({ ...env, AFFECT_APP_SECRETS: 'fixture-private' })).toThrow('app-env.ts')
+
+    const legacy = { ...productionInputs('fixture-secret'), AFFECT_APP_SECRETS: 'fixture-private' }
+    expect(() => read(legacy)).toThrow('app-env.ts')
+    expect(legacy).toStrictEqual({ ALCHEMY_STAGE: 'prod' })
   })
 
   it('reports safe migration guidance when CI suppresses stack errors', () => {
@@ -319,7 +284,7 @@ describe(readAlchemyAppBindings, () => {
       try {
         readAlchemyAppBindings({ env: process.env, production: true, legacyDeclarationExists: false })
       } catch {
-        if (process.env.APP_SECRET_00 === undefined) process.exit(0)
+        if (process.env.APP_PRIVATE_API === undefined) process.exit(0)
       }
       process.exit(1)
     `
@@ -333,7 +298,7 @@ describe(readAlchemyAppBindings, () => {
           PATH: processEnv['PATH'],
           GITHUB_ACTIONS: 'true',
           AFFECT_HAS_LEGACY_APP_SECRETS: 'true',
-          APP_SECRET_00: 'fixture-private',
+          APP_PRIVATE_API: 'fixture-private',
         },
       },
     )

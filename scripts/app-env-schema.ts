@@ -16,8 +16,8 @@ export const appEnvEntries = (definitions: Record<string, AppSecret>) => {
   const entries = Record.toEntries(definitions)
 
   for (const [name, definition] of entries) {
-    if (name === 'APP_CLOUDFLARE_EMAIL_TOKEN') {
-      throw new Error('APP_CLOUDFLARE_EMAIL_TOKEN is reserved for production email delivery.')
+    if (name === 'APP_CLOUDFLARE_EMAIL_TOKEN' || name === 'APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN') {
+      throw new Error(`${name} is reserved for production email delivery.`)
     }
 
     if (!Schema.is(key)(name)) {

@@ -1,9 +1,9 @@
 import type { DeploymentInput } from '@samebase/alchemy-convex'
 import type { Output } from 'alchemy/Output'
 import type { EnvFromDefinition } from 'convex/server'
-import { Option, Record, Redacted, Schema, String } from 'effect'
-import { contains, filter, makeBy, map } from 'effect/Array'
-import { env as processEnv, getBuiltinModule, stderr } from 'node:process'
+import { Record, Redacted, Schema, String } from 'effect'
+import { contains, filter, map } from 'effect/Array'
+import { env as processEnv, stderr } from 'node:process'
 import { appEnv } from '../app-env'
 import type { AppSecret } from './app-env-schema'
 import { appEnvEntries } from './app-env-schema'
@@ -45,11 +45,9 @@ const inputs = {
   },
 } as const
 
-const slots = makeBy(16, (index) => `APP_SECRET_${String.padStart(2, '0')(`${index}`)}`)
 const suffix = String.slice('APP_'.length)
 const bindingLimits = { convex: 8 * 1024, worker: 5000 }
 const secretLine = singleLine.check(Schema.makeFilter((value) => String.trim(value) !== ''))
-const encodeKeys = Schema.encodeOption(Schema.fromJsonString(Schema.Array(Schema.String)))
 
 type AppBindings = Record<keyof typeof bindingLimits, Record<string, string>>
 
@@ -61,35 +59,8 @@ const isProduction = (stage: string | undefined) => {
   return stage === 'prod'
 }
 
-const appSlots = (declarations: Record<string, AppSecret>, production: boolean) => {
-  const stage = production ? 'production' : 'preview'
-
-  const entries = filter(appEnvEntries(declarations), ([, { stages }]) => contains(stages, stage))
-
-  if (entries.length > slots.length) {
-    throw new Error(
-      `app-env.ts exceeds the ${slots.length} application secrets allowed for ${stage}.`,
-    )
-  }
-
-  const keys = map(slots, (_, index) => suffix(entries[index]?.[0] ?? ''))
-
-  return { entries, keys: Option.getOrThrow(encodeKeys(keys)) }
-}
-
-if (import.meta.main) {
-  const { keys } = appSlots(appEnv, isProduction(processEnv['ALCHEMY_STAGE']))
-  const output = processEnv['GITHUB_OUTPUT']
-
-  if (output === undefined || output === '') {
-    throw new Error('GitHub Actions must supply GITHUB_OUTPUT.')
-  }
-
-  getBuiltinModule('node:fs').appendFileSync(output, `keys=${keys}\n`)
-}
-
 // The CI runner hides arbitrary stack errors. Report only our own diagnostics with
-// validated names here, never schema causes, supplied mappings or input values.
+// validated names here, never schema causes, unknown names or input values.
 const bindingError = (env: NodeJS.ProcessEnv, message: string) => {
   if (env === processEnv && env['GITHUB_ACTIONS'] === 'true') {
     stderr.write(`${message}\n`)
@@ -98,42 +69,35 @@ const bindingError = (env: NodeJS.ProcessEnv, message: string) => {
   return new Error(message)
 }
 
-const takeSlots = (env: NodeJS.ProcessEnv) => {
-  const mapping = env['AFFECT_APP_SLOT_KEYS']
-
+const takeAppInputs = (env: NodeJS.ProcessEnv) => {
   const legacy =
     (env['AFFECT_APP_SECRETS'] ?? '') !== '' || env['AFFECT_HAS_LEGACY_APP_SECRETS'] === 'true'
 
-  const values = map(slots, (name) => env[name])
-  let overflow = false
+  const values: Record<string, string> = {}
+  let cleared = Reflect.deleteProperty(env, 'AFFECT_APP_SECRETS')
 
-  // Scrub before validation so even failures cannot pass slots to provider subprocesses.
+  // Clear every mapped input before validation, including unknown and wrong-stage names.
   for (const name of Record.keys<string, string | undefined>(env)) {
-    if (String.startsWith('APP_SECRET_')(name)) {
-      if (!contains(slots, name) && (env[name] ?? '') !== '') {
-        overflow = true
-      }
+    if (!String.startsWith('APP_')(name)) {
+      continue
+    }
 
-      if (!Reflect.deleteProperty(env, name)) {
-        throw bindingError(
-          env,
-          'Could not clear application secret slots from the process environment.',
-        )
-      }
+    const raw = env[name]
+
+    if (raw !== undefined && raw !== '') {
+      values[name] = raw
+    }
+
+    if (!Reflect.deleteProperty(env, name)) {
+      cleared = false
     }
   }
 
-  Reflect.deleteProperty(env, 'AFFECT_APP_SLOT_KEYS')
-  Reflect.deleteProperty(env, 'AFFECT_APP_SECRETS')
-
-  if (overflow) {
-    throw bindingError(
-      env,
-      'Unexpected application secret slot outside APP_SECRET_00 through APP_SECRET_15.',
-    )
+  if (!cleared) {
+    throw bindingError(env, 'Could not clear application secrets from the process environment.')
   }
 
-  return { mapping, legacy, values }
+  return { legacy, values }
 }
 
 export const appBindingReader =
@@ -147,7 +111,7 @@ export const appBindingReader =
     production: boolean
     legacyDeclarationExists: boolean
   }) => {
-    const { mapping, legacy, values } = takeSlots(env)
+    const { legacy, values } = takeAppInputs(env)
 
     if (legacyDeclarationExists || legacy) {
       throw bindingError(
@@ -163,13 +127,17 @@ export const appBindingReader =
       )
     }
 
-    const { entries, keys } = appSlots(declarations, production)
+    const stage = production ? 'production' : 'preview'
+    const entries = filter(appEnvEntries(declarations), ([, { stages }]) => contains(stages, stage))
+    const names = new Set(map(entries, ([name]) => name))
 
-    if (mapping !== keys) {
-      throw bindingError(
-        env,
-        'AFFECT_APP_SLOT_KEYS must match the stage mapping generated from app-env.ts.',
-      )
+    for (const name of Record.keys(values)) {
+      if (!names.has(name)) {
+        throw bindingError(
+          env,
+          `Unexpected application secret. Check the ${stage} workflow mappings against app-env.ts.`,
+        )
+      }
     }
 
     const bindings: AppBindings = {
@@ -177,24 +145,11 @@ export const appBindingReader =
       worker: {},
     }
 
-    for (const [index, raw] of values.entries()) {
-      const entry = entries[index]
-
-      if (entry === undefined) {
-        if (raw !== undefined && raw !== '') {
-          throw bindingError(
-            env,
-            `Unexpected value in unused application secret slot ${slots[index]}.`,
-          )
-        }
-
-        continue
-      }
-
-      const [name, { consumers, required, schema }] = entry
+    for (const [name, { consumers, required, schema }] of entries) {
+      const raw = values[name]
       const secret = `APP_${production ? 'PRODUCTION' : 'PREVIEW'}_${suffix(name)}`
 
-      if (raw === undefined || raw === '') {
+      if (raw === undefined) {
         if (required) {
           throw bindingError(env, `Set the required GitHub Actions secret ${secret}.`)
         }
