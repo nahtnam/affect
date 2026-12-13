@@ -260,7 +260,11 @@ const checkProductionDeployment = Effect.fnUntraced(function* checkProductionDep
   ])
 
   if (status !== 200 || !Schema.is(expected)(body)) {
-    throw refuse()
+    throw new Error(
+      recovering
+        ? 'Cannot confirm an unused Convex production deployment. Check the recorded default and its deployment history before retrying Backend creation.'
+        : 'Cannot verify the Convex production default. Compare the current default with the deployment recorded in Alchemy project state.',
+    )
   }
 })
 
@@ -287,7 +291,9 @@ const checkUnrecordedPreview = Effect.fnUntraced(function* checkUnrecordedPrevie
   )
 
   if (status !== 200 || !Schema.is(expected)(body)) {
-    throw refuse()
+    throw new Error(
+      'Cannot rule out an existing Convex preview. Check this stage’s preview reference in the recorded project. Do not adopt by name.',
+    )
   }
 })
 
@@ -493,7 +499,11 @@ const checkUnrecordedAccess = Effect.fnUntraced(function* checkUnrecordedAccess(
     const apps = decode(body)
 
     if (status !== 200 || Option.isNone(apps)) {
-      throw refuse()
+      throw new Error(
+        status === 200
+          ? 'Cannot rule out an existing Cloudflare Access application. Check all application domains and destinations for the preview hostname. Do not adopt by name.'
+          : 'Could not read the Cloudflare Access application list. Verify that CI can read every page before retrying.',
+      )
     }
 
     const { result, result_info: info } = apps.value
@@ -508,7 +518,9 @@ const checkUnrecordedAccess = Effect.fnUntraced(function* checkUnrecordedAccess(
       info.count !== result.length ||
       result.length !== Math.min(perPage, total - (page - 1) * perPage)
     ) {
-      throw refuse()
+      throw new Error(
+        'Cloudflare Access returned incomplete or inconsistent pages. Retry when the full application list is available.',
+      )
     }
 
     if (page >= info.total_pages) {
@@ -617,7 +629,9 @@ const checkStage = Effect.fnUntraced(function* checkStage(info: Stage) {
   const pending = yield* state.getReplacedResources({ stack, stage })
 
   if (pending.length > 0) {
-    throw refuse()
+    throw new Error(
+      'This stage has a pending replacement. Reconcile the old and new resource IDs with Alchemy state before retrying.',
+    )
   }
 
   const readProject = state
@@ -629,7 +643,9 @@ const checkStage = Effect.fnUntraced(function* checkStage(info: Stage) {
   const project = yield* readProject
 
   if (!target.production && verifyClosure === undefined && project === undefined) {
-    throw refuse()
+    throw new Error(
+      'Preview requires a recorded Convex project. Check the production deployment on main before retrying the preview.',
+    )
   }
 
   // beta.87 snapshots every listed row, including orphaned resources and actions.
@@ -644,7 +660,9 @@ const checkStage = Effect.fnUntraced(function* checkStage(info: Stage) {
       unchecked = new Set(ids)
 
       if (workerId !== undefined && !unchecked.has('Website')) {
-        throw refuse()
+        throw new Error(
+          'A Cloudflare Worker exists without a Website entry in this stage. Verify its ID and ownership tags against Alchemy state. Do not adopt by name.',
+        )
       }
     }
 

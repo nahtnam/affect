@@ -80,7 +80,6 @@ describe('Alchemy workflow', () => {
   })
 
   it('maps only the selected account and optional app variables', () => {
-    expect(close).toContain("vars.ALCHEMY_CLOUDFLARE_ACCOUNT_ID != ''")
     expect(alchemy).toContain(
       `ALCHEMY_CLOUDFLARE_ACCOUNT_ID: ${expression('vars.ALCHEMY_CLOUDFLARE_ACCOUNT_ID')}`,
     )
@@ -144,6 +143,7 @@ describe('Alchemy workflow', () => {
     expect(alchemy).toContain(`ref: ${expression('github.sha')}`)
     expect(close).toContain('github.event.pull_request.head.repo.id == github.event.repository.id')
     expect(close).toMatch(/concurrency: \*preview-queue.*destroy: true/su)
+    expect(close).not.toContain('vars.ALCHEMY_CLOUDFLARE_ACCOUNT_ID')
   })
 
   it('checks trusted deployment configuration before installing or destroying a preview', () => {

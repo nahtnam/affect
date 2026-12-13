@@ -130,8 +130,7 @@ jobs:
       github.event.pull_request.base.repo.id == github.event.repository.id &&
       github.event.pull_request.head.repo.id == github.event.repository.id &&
       github.event.pull_request.user.type == 'User' &&
-      !endsWith(github.event.pull_request.user.login, '[bot]') &&
-      vars.ALCHEMY_CLOUDFLARE_ACCOUNT_ID != ''
+      !endsWith(github.event.pull_request.user.login, '[bot]')
     permissions: *preview-permissions
     concurrency: *preview-queue
     uses: ./.github/workflows/alchemy.yml

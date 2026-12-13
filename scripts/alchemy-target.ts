@@ -1,6 +1,5 @@
-import { Array, Effect, Option, Schema, String, pipe } from 'effect'
+import { Array, Effect, Option, Schema, String } from 'effect'
 
-import { appName } from '../app-config'
 import { isPreviewEmailAddress } from '../convex/lib/previewEmailAddress'
 
 const slug = Schema.String.check(
@@ -142,16 +141,11 @@ export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain:
     throw new Error('Set the GitHub Actions variable ALCHEMY_CLOUDFLARE_ACCOUNT_ID for this app.')
   }
 
-  const project = pipe(
-    appName,
-    String.trim,
-    String.toLowerCase,
-    String.replaceAll(/[^a-z0-9]+/gu, '-'),
-    String.replaceAll(/^-|-$/gu, ''),
-  )
+  const repository = env['GITHUB_REPOSITORY'] ?? ''
+  const normalized = String.toLowerCase(repository)
 
   const parsed = Schema.decodeUnknownOption(repositoryTarget)({
-    project,
+    project: String.split(normalized, '/')[1],
     owner: env['GITHUB_REPOSITORY_OWNER'],
     repositoryId: env['GITHUB_REPOSITORY_ID'],
     accountId: env['ALCHEMY_CLOUDFLARE_ACCOUNT_ID'],
@@ -159,17 +153,14 @@ export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain:
   })
 
   if (parsed._tag === 'None') {
-    throw new Error('Invalid app slug, GitHub repository ID, deploy stage, or provider target.')
+    throw new Error('Invalid GitHub repository, repository ID, deploy stage, or provider target.')
   }
 
   const target = parsed.value
-  const repository = env['GITHUB_REPOSITORY']
+  const { project } = target
 
-  if (
-    repository === undefined ||
-    String.toLowerCase(repository) !== `${String.toLowerCase(target.owner)}/${project}`
-  ) {
-    throw new Error('The app name slug must match this GitHub repository.')
+  if (normalized !== `${String.toLowerCase(target.owner)}/${project}`) {
+    throw new Error('GitHub repository does not match the target owner and project.')
   }
 
   if (target.stage === 'prod') {

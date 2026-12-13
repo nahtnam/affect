@@ -636,6 +636,10 @@ describe('Alchemy native lifecycle', () => {
     for (const mode of ['preview', 'close'] as const) {
       const result = test.run(mode)
       expect([result.status, result.changes]).toStrictEqual([1, []])
+      expect(result.output).toContain(
+        'Check this stage’s preview reference in the recorded project',
+      )
+      expect(result.output).not.toContain(deployment.name)
     }
   }, 30_000)
 
@@ -646,6 +650,8 @@ describe('Alchemy native lifecycle', () => {
       test.update({ production })
       const retry = test.run('production', settings)
       expect([retry.status, retry.changes]).toStrictEqual([1, []])
+      expect(retry.output).toContain('Check the recorded default and its deployment history')
+      expect(retry.output).not.toMatch(/another-app-123|proud-cat-456|fixture-delivery/u)
     }
   }, 20_000)
 
@@ -696,6 +702,8 @@ describe('Alchemy native lifecycle', () => {
     for (const mode of ['close', 'preview'] as const) {
       const ambiguous = test.run(mode)
       expect([ambiguous.status, ambiguous.changes]).toStrictEqual([1, []])
+      expect(ambiguous.output).toContain('Check all application domains and destinations')
+      expect(ambiguous.output).not.toContain(appId)
     }
 
     test.update({ accessPresent: false })
@@ -730,15 +738,28 @@ describe('Alchemy native lifecycle', () => {
       { accessApps: [...firstPage, {}] },
       { pageInfo: { page: 1 } },
       { pageInfo: { total_count: 1003 } },
-      { denyPage: true },
     ]) {
-      test.update({ accessApps, pageInfo: {}, denyPage: false, ...overrides })
+      test.update({ accessApps, pageInfo: {}, ...overrides })
       const blocked = test.run()
       expect(blocked.requests).toContain(secondPage)
       expect([blocked.status, blocked.changes]).toStrictEqual([1, []])
+      expect(blocked.output).toContain(
+        'pageInfo' in overrides
+          ? 'Retry when the full application list is available'
+          : 'Check all application domains and destinations',
+      )
     }
 
-    test.update({ accessApps, pageInfo: {}, denyPage: false })
+    test.update({ accessApps, pageInfo: {}, denyPage: true })
+    const denied = test.run()
+    expect(denied.requests).toContain(secondPage)
+    expect([denied.status, denied.changes, denied.output]).toStrictEqual([
+      1,
+      [],
+      expect.stringContaining('Verify that CI can read every page'),
+    ])
+
+    test.update({ denyPage: false })
     const absent = test.run()
     expect([absent.status, Array.contains(secondPage)(absent.requests)]).toStrictEqual([0, true])
     expect(absent.changes).not.toContain(accessDelete)
@@ -819,11 +840,33 @@ describe('Alchemy native lifecycle', () => {
     expect([test.data()['pr-12'], test.data()['prod']]).toStrictEqual([{}, { Project: project }])
   }, 30_000)
 
+  it('directs a preview without a recorded project to the production deployment', () => {
+    const result = fixture({ prod: {}, workerPresent: false, 'pr-12': {} }).run('preview')
+    expect([result.status, result.changes]).toStrictEqual([1, []])
+    expect(result.output).toContain('Check the production deployment on main')
+  }, 20_000)
+
+  it('requires manual reconciliation of a pending replacement before close', () => {
+    const result = fixture({ pending: [{ ...backend, status: 'replaced' }] }).run()
+    expect([result.status, result.changes]).toStrictEqual([1, []])
+    expect(result.output).toContain('pending replacement. Reconcile the old and new resource IDs')
+    expect(result.output).not.toContain(deployment.name)
+  }, 20_000)
+
+  it('blocks close when the live Worker has no Website entry in state', () => {
+    const result = fixture({
+      'pr-12': { PreviewAccess: access, Backend: backend, AuthSecret: secret },
+    }).run()
+
+    expect([result.status, result.changes]).toStrictEqual([1, []])
+    expect(result.output).toContain('Verify its ID and ownership tags against Alchemy state')
+    expect(result.output).not.toContain('worker-id')
+  }, 20_000)
+
   it.each([
     { 'pr-12': { ...stageRows, PreviewProject: project } },
     { 'pr-12': { ...stageRows, Unexpected: { kind: 'action', status: 'ran' } } },
     { 'pr-12': { ...stageRows, Website: null } },
-    { 'pr-12': { PreviewAccess: access, Backend: backend, AuthSecret: secret } },
     {
       'pr-12': {
         ...stageRows,
@@ -837,7 +880,6 @@ describe('Alchemy native lifecycle', () => {
       },
     },
     { 'pr-12': { ...stageRows, Backend: { ...backend, removalPolicy: 'retain' } } },
-    { pending: [{ ...backend, status: 'replaced' }] },
     { deployment: { ...deployment, deploymentType: 'prod' } },
     { app: { ...app, domain: 'unrelated.example.test' } },
   ])(
@@ -1001,7 +1043,12 @@ describe('Alchemy native lifecycle', () => {
 
     test.update({ production: { name: 'another-app-123', lastDeployTime: 123 } })
     const moved = test.run('production', settings)
-    expect([moved.status, moved.changes, test.data()['prod']]).toStrictEqual([1, [], prod])
+    expect([moved.status, moved.changes, test.data()['prod'], moved.output]).toStrictEqual([
+      1,
+      [],
+      prod,
+      expect.stringContaining('Compare the current default with the deployment recorded'),
+    ])
   }, 30_000)
 
   it.each(['bypass', 'allow'])(

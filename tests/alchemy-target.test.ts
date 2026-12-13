@@ -1,6 +1,5 @@
-import { Array, Effect, Schema, String, pipe } from 'effect'
+import { Effect, Schema, String } from 'effect'
 import { describe, expect, it, vi } from 'vitest'
-import { appName } from '../app-config'
 import {
   actionsTarget,
   checkedRequest,
@@ -12,14 +11,7 @@ import {
 const prodAccount = String.repeat(32)('1')
 const zoneId = String.repeat(32)('3')
 
-const project = pipe(
-  appName,
-  String.toLowerCase,
-  String.split(/[^a-z0-9]+/u),
-  Array.filter(String.isNonEmpty),
-  Array.join('-'),
-)
-
+const project = 'affect'
 const stage = 'pr-123'
 const domain = 'app.example.test'
 
@@ -58,10 +50,14 @@ describe(actionsTarget, () => {
     },
   )
 
-  it('rejects a checkout whose app name does not match the repository', () => {
-    expect(() => target({ ...production, GITHUB_REPOSITORY: 'example-org/other' }, domain)).toThrow(
-      'app name slug',
-    )
+  it('names resources from the repository independently of the app display name', () => {
+    const repository = 'Example-Org/Transit-Desk'
+    expect(target({ ...production, GITHUB_REPOSITORY: repository })).toMatchObject({
+      repository,
+      project: 'transit-desk',
+      worker: 'transit-desk',
+    })
+    expect(target({ ...preview, GITHUB_REPOSITORY: repository }).worker).toBe('transit-desk-pr-123')
   })
 
   it('matches the canonical GitHub repository casing in the checked event', () => {
@@ -105,7 +101,13 @@ describe(actionsTarget, () => {
   })
 
   it.each([
+    { GITHUB_REPOSITORY: 'other/affect' },
+    { GITHUB_REPOSITORY: 'example-org/affect/extra' },
+    { GITHUB_REPOSITORY: 'example-org/invalid_slug' },
+    { GITHUB_REPOSITORY: 'example-org/Affect-PR-12' },
+    { GITHUB_REPOSITORY: `example-org/${String.repeat(41)('a')}` },
     { GITHUB_REPOSITORY_ID: '' },
+    { GITHUB_REPOSITORY_ID: '9007199254740992' },
     { ALCHEMY_CLOUDFLARE_ACCOUNT_ID: 'invalid' },
     { ALCHEMY_STAGE: 'pr-0' },
   ])('rejects invalid target identity %j', (overrides) => {
