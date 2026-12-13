@@ -211,8 +211,10 @@ globalThis.fetch = async (input, init) => {
     data.mail = ownMail; persist(); return ok(data.mail)
   }
   if (method === 'GET' && path === mailPath) return ok(data.foreignMail ? [foreignMail] : data.mail ? [data.mail] : [])
-  if (method === 'GET' && path === mailPath + '/mail-id') return data.foreignMail
-    ? absent(2033, 'Sending Subdomain Not Found') : ok(data.mail)
+  if (method === 'GET' && path === mailPath + '/mail-id') {
+    if (data.mailStatus) return Response.json({ detail:'fixture-private-response' }, { status:data.mailStatus })
+    return data.foreignMail ? absent(2033, 'Sending Subdomain Not Found') : ok(data.mail)
+  }
   if (method === 'PATCH' && path === mailPath + '/foreign-mail-id') return ok({ ...foreignMail, preview_enabled:false })
   if (path.endsWith('/dns_records')) return ok([])
   throw new Error('Unexpected synthetic request ' + method + ' ' + path)
@@ -515,36 +517,68 @@ describe('Alchemy native lifecycle', () => {
     20_000,
   )
 
-  it.each(['production', 'preview'] as const)(
-    'stops for manual repair after an interrupted %s creation',
-    (mode) => {
+  it.each([
+    { mode: 'preview', next: 'preview', resourcesLeft: 4, deletesAccess: false },
+    { mode: 'preview', next: 'close', resourcesLeft: 0, deletesAccess: true },
+    { mode: 'production', next: 'production', resourcesLeft: 5, deletesAccess: false },
+  ] as const)(
+    'handles a failed first Worker build on $next when the Worker is absent',
+    ({ mode, next, resourcesLeft, deletesAccess }) => {
       const production = mode === 'production'
+      const stage = production ? 'prod' : 'pr-12'
 
       const test = fixture({
         workerPresent: false,
         accessPresent: false,
-        backendPresent: false,
         'pr-12': {},
         ...(production && { worker: 'affect', prod: {} }),
       })
 
       const settings = production ? productionEmail : {}
+
       const first = test.run(mode, { ...settings, FIXTURE_FAIL: 'Website' })
+
       expect(first.status).toBe(1)
       expect(first.output).toContain('simulated provider failure')
-      expect(test.data()[production ? 'prod' : 'pr-12']).toMatchObject({
-        Website: { status: 'creating' },
+      expect(test.data()[stage]).toMatchObject({ Website: { status: 'creating' } })
+
+      const retry = test.run(next, settings)
+
+      const rows = Schema.decodeUnknownSync(Schema.JsonObject)(test.data()[stage])
+      expect({
+        status: retry.status,
+        resourcesLeft: Record.keys(rows).length,
+        deletesAccess: Array.some<string>(String.includes(accessDelete))(retry.requests),
+        deletesWorker: Array.some<string>(String.includes(workerDelete))(retry.requests),
+        finished: Schema.is(Schema.Struct({ status: Schema.Literal('created') }))(rows['Website']),
+      }).toStrictEqual({
+        status: 0,
+        resourcesLeft,
+        deletesAccess,
+        deletesWorker: false,
+        finished: next !== 'close',
+      })
+      expect(retry.output).not.toMatch(/fixture-service|fixture-delivery/u)
+    },
+    30_000,
+  )
+
+  it.each(['preview', 'close'] as const)(
+    'stops before writes on %s when the Worker exists without a completed checkpoint',
+    (next) => {
+      const test = fixture({
+        workerPresent: false,
+        accessPresent: false,
+        'pr-12': {},
       })
 
-      for (const request of production ? [mode] : ([mode, 'close'] as const)) {
-        const retry = test.run(request, settings)
-        expect([retry.status, retry.changes, retry.output]).toStrictEqual([
-          1,
-          [],
-          expect.stringContaining('repair the state manually'),
-        ])
-        expect(retry.output).not.toMatch(/fixture-service|fixture-delivery/u)
-      }
+      expect(test.run('preview', { FIXTURE_FAIL: 'Website' }).status).toBe(1)
+      test.update({ workerPresent: true })
+
+      const retry = test.run(next)
+
+      expect([retry.status, retry.changes]).toStrictEqual([1, []])
+      expect(retry.output).toContain('repair the state manually')
     },
     30_000,
   )
@@ -878,6 +912,29 @@ describe('Alchemy native lifecycle', () => {
     expect(retry.output).toContain('unowned Alchemy state')
     expect(retry.output).not.toContain('foreign-mail-id')
   }, 20_000)
+
+  it.each([
+    [401, 'Check the account and token permissions.'],
+    [403, 'Check the account and token permissions.'],
+    [429, 'Rerun the same job after the provider recovers.'],
+    [503, 'Rerun the same job after the provider recovers.'],
+  ] as const)(
+    'reports verification HTTP %i without writes or response details',
+    (mailStatus, hint) => {
+      const test = fixture({ worker: 'affect', workerPresent: false, prod: {} })
+
+      expect(test.run('production', productionEmail).status).toBe(0)
+      test.update({ mailStatus })
+
+      const retry = test.run('production', productionEmail)
+
+      expect([retry.status, retry.changes]).toStrictEqual([1, []])
+      expect(retry.output).toContain(`HTTP ${mailStatus}`)
+      expect(retry.output).toContain(hint)
+      expect(retry.output).not.toMatch(/fixture-private-response|unowned Alchemy state/u)
+    },
+    20_000,
+  )
 
   it('protects all production resources and persists protection even on an unchanged plan', () => {
     const test = fixture({ worker: 'affect', workerPresent: false, prod: {} })

@@ -15,7 +15,21 @@ export const readApi = ({ origin, token }: { origin: string; token: string }) =>
         HttpClientRequest.get(`${origin}/${path}`).pipe(HttpClientRequest.bearerToken(token)),
       )
 
-      return { status: response.status, body: yield* response.json }
+      const { status } = response
+
+      if (status === 401 || status === 403) {
+        throw new Error(
+          `Deployment verification was denied (HTTP ${status}). Check the account and token permissions.`,
+        )
+      }
+
+      if (status === 429 || status >= 500) {
+        throw new Error(
+          `Deployment verification hit a temporary provider failure (HTTP ${status}). Rerun the same job after the provider recovers.`,
+        )
+      }
+
+      return { status, body: yield* response.json }
     },
     Effect.timeout('10 seconds'),
     Effect.provide(FetchHttpClient.layer),
@@ -212,15 +226,68 @@ const checkAccess = Effect.fnUntraced(function* checkAccess(row: ResourceState, 
   })
 })
 
+const checkWorker = (row: ResourceState, { target, workerId }: Stage) => {
+  const workerName = Schema.Literal(target.worker)
+
+  // Account, script and mode determine whether the provider replaces a Worker.
+  checkProps(
+    row,
+    Schema.Struct({
+      name: workerName,
+      namespace: absent,
+      preview: absent,
+      version: absent,
+    }),
+  )
+
+  if (row.status === 'creating') {
+    // A failed first Vite build can leave state before any Worker is uploaded.
+    // The ingress preflight has already checked the expected hostname and script.
+    if (workerId !== undefined) {
+      throw refuse()
+    }
+
+    identity(row, {
+      attr: absent,
+      adopting: absent,
+      adoptionBlocked: absent,
+      propsIncomplete: absent,
+    })
+
+    return
+  }
+
+  identity(row, {
+    attr: Schema.Struct({
+      accountId: Schema.Literal(target.accountId),
+      workerName,
+      workerId: workerId === undefined ? Schema.NonEmptyString : Schema.Literal(workerId),
+      namespace: absent,
+      previewOf: absent,
+      versionOf: absent,
+      routes: empty,
+      affinityZoneIds: empty,
+      domain: target.production ? Schema.optionalKey(Schema.Unknown) : absent,
+      domains: absent,
+    }),
+  })
+}
+
 const checkResource = Effect.fnUntraced(function* checkResource(
   row: ResourceState,
   project: Project | undefined,
   info: Stage,
 ) {
-  const { target, workerId, zoneId } = info
+  const { target, zoneId } = info
   const { fqn, resourceType, attr } = row
 
-  if (attr === undefined) {
+  if (fqn === 'Website' && resourceType === 'Cloudflare.Worker') {
+    checkWorker(row, info)
+
+    return
+  }
+
+  if (attr === undefined || row.status === 'creating') {
     throw refuse()
   }
 
@@ -255,34 +322,6 @@ const checkResource = Effect.fnUntraced(function* checkResource(
     })
   } else if (fqn === 'AuthSecret' && resourceType === 'Alchemy.Random') {
     identity(attr, { text: Schema.Redacted(Schema.NonEmptyString) })
-  } else if (fqn === 'Website' && resourceType === 'Cloudflare.Worker') {
-    // Account, script and mode determine whether the provider replaces a Worker.
-    const workerName = Schema.Literal(target.worker)
-
-    checkProps(
-      row,
-      Schema.Struct({
-        name: workerName,
-        namespace: absent,
-        preview: absent,
-        version: absent,
-      }),
-    )
-
-    identity(row, {
-      attr: Schema.Struct({
-        accountId: Schema.Literal(target.accountId),
-        workerName,
-        workerId: workerId === undefined ? Schema.NonEmptyString : Schema.Literal(workerId),
-        namespace: absent,
-        previewOf: absent,
-        versionOf: absent,
-        routes: empty,
-        affinityZoneIds: empty,
-        domain: target.production ? Schema.optionalKey(Schema.Unknown) : absent,
-        domains: absent,
-      }),
-    })
   } else if (fqn === 'PreviewAccess' && !target.production) {
     yield* checkAccess(row, info)
   } else if (fqn === 'Backend' && project !== undefined && resourceType === 'Convex.Deployment') {
@@ -343,7 +382,9 @@ const checkStage = Effect.fnUntraced(function* checkStage(info: Stage) {
       logicalId: Schema.Literal(fqn),
       providerMode: Schema.optional(Schema.Literal('live')),
       removalPolicy: target.production ? Schema.optional(Schema.String) : Schema.Literal('destroy'),
-      status: close ? Schema.Literals(['created', 'updated', 'updating', 'deleting']) : resumable,
+      status: close
+        ? Schema.Literals(['created', 'updated', 'updating', 'creating', 'deleting'])
+        : Schema.Union([resumable, Schema.Literal('creating')]),
     })
 
     checkUpdate(row)
