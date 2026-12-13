@@ -1,8 +1,10 @@
 import { execFileSync } from 'node:child_process'
 import { Option, Order, Record, Schema, String } from 'effect'
-import { every, filter, findFirstIndex, fromIterable, map, sort } from 'effect/Array'
+import { contains, every, filter, findFirstIndex, fromIterable, map, sort } from 'effect/Array'
 import { describe, expect, it } from 'vitest'
 import workflowSource from '../.github/workflows/check.yml?raw'
+import { appEnv } from '../app-env'
+import { appEnvEntries } from '../scripts/app-env-schema'
 
 const envSchema = Schema.Record(Schema.String, Schema.String)
 
@@ -79,8 +81,8 @@ describe('Alchemy workflow', () => {
   })
 
   it.each([
-    ['PRODUCTION', deploy, [email, 'AFFECT_PRODUCTION_APP_SECRETS']],
-    ['PREVIEW', preview, ['ALCHEMY_ACCESS_EMAILS', 'AFFECT_PREVIEW_APP_SECRETS']],
+    ['production', deploy, [email, 'AFFECT_PRODUCTION_APP_SECRETS']],
+    ['preview', preview, ['ALCHEMY_ACCESS_EMAILS', 'AFFECT_PREVIEW_APP_SECRETS']],
   ] as const)(
     'maps only named %s app inputs and its provider credentials',
     (stage, runner, extra) => {
@@ -91,7 +93,20 @@ describe('Alchemy workflow', () => {
         (name) => String.startsWith('APP_')(name) && name !== email,
       )
 
-      const customSecrets = map(custom, (name) => `APP_${stage}_${String.slice(4)(name)}`)
+      const declared = map(
+        filter(appEnvEntries(appEnv), ([, { stages }]) => contains(stages, stage)),
+        ([name]) => name,
+      )
+
+      expect(
+        sort(custom, Order.String),
+        `Match ${stage} mappings in check.yml to app-env.ts`,
+      ).toStrictEqual(sort(declared, Order.String))
+
+      const customSecrets = map(
+        custom,
+        (name) => `APP_${String.toUpperCase(stage)}_${String.slice(4)(name)}`,
+      )
 
       expect(map(custom, (name) => env[name])).toStrictEqual(map(customSecrets, expression))
       expect(sort(secretRefs(runner), Order.String)).toStrictEqual(

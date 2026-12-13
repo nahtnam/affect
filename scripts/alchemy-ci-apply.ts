@@ -2,7 +2,7 @@ import * as Cloudflare from '@alchemy.run/cloudflare'
 import { AlchemyContext, Stack } from 'alchemy'
 import { State } from 'alchemy/State'
 import type { Attr, PersistedState, ResourceState } from 'alchemy/State'
-import { Array, Effect, Layer, Option, Schema } from 'effect'
+import { Array, Effect, Equal, Layer, Option, Schema } from 'effect'
 import { FetchHttpClient, HttpClient, HttpClientRequest } from 'effect/http'
 import type { actionsTarget } from './alchemy-target'
 
@@ -66,11 +66,46 @@ const empty = Schema.optional(Schema.Array(Schema.Never))
 const identity = <F extends Fields>(value: Attr, fields: F) =>
   Option.getOrThrowWith(Schema.decodeUnknownOption(Schema.Struct(fields))(value), refuse)
 
-const projectIdentity = (row: PersistedState, { target, teamId }: Stage) =>
-  identity(row, {
+const resumable = Schema.Literals(['created', 'updated', 'updating'])
+
+const previousOutput = Schema.Struct({
+  props: Schema.Record(Schema.String, Schema.Unknown),
+  attr: Schema.Record(Schema.String, Schema.Unknown),
+  bindings: Schema.Array(Schema.Unknown),
+})
+
+// A normal native update keeps the recorded attributes until reconcile succeeds.
+const checkUpdate = (row: ResourceState) => {
+  if (
+    row.status === 'updating' &&
+    (row.adopting !== undefined ||
+      !Schema.is(previousOutput)(row.old) ||
+      !Equal.equals(row.attr, row.old.attr))
+  ) {
+    throw refuse()
+  }
+}
+
+const checkProps = (row: ResourceState, props: Schema.ConstraintDecoder<unknown>) => {
+  if (
+    !Schema.is(props)(row.props) ||
+    (row.status === 'updating' && !Schema.is(props)(row.old.props))
+  ) {
+    throw refuse()
+  }
+}
+
+const projectIdentity = (row: PersistedState, { target, teamId }: Stage) => {
+  if (row.kind === 'action') {
+    throw refuse()
+  }
+
+  checkUpdate(row)
+
+  return identity(row, {
     fqn: Schema.Literal('Project'),
     resourceType: Schema.Literal('Convex.Project'),
-    status: Schema.Literals(['created', 'updated']),
+    status: resumable,
     attr: Schema.Struct({
       name: Schema.Literal(target.project),
       teamId: Schema.Literal(teamId),
@@ -78,6 +113,7 @@ const projectIdentity = (row: PersistedState, { target, teamId }: Stage) =>
       prodDeploymentName: name,
     }),
   }).attr
+}
 
 type Project = ReturnType<typeof projectIdentity>
 
@@ -139,9 +175,10 @@ const checkAccess = Effect.fnUntraced(function* checkAccess(row: ResourceState, 
   const domain = Schema.Literal(info.hostname)
   const app = { type: Schema.Literal('self_hosted'), domain }
 
+  checkProps(row, Schema.Struct({ ...app, applicationId: absent }))
+
   const { attr: access } = identity(row, {
     resourceType: Schema.Literal('Cloudflare.Access.Application'),
-    props: Schema.Struct(app),
     attr: Schema.Struct({
       ...app,
       accountId: Schema.Literal(info.target.accountId),
@@ -205,13 +242,17 @@ const checkResource = Effect.fnUntraced(function* checkResource(
     // Account, script and mode determine whether the provider replaces a Worker.
     const workerName = Schema.Literal(target.worker)
 
-    identity(row, {
-      props: Schema.Struct({
+    checkProps(
+      row,
+      Schema.Struct({
         name: workerName,
         namespace: absent,
         preview: absent,
         version: absent,
       }),
+    )
+
+    identity(row, {
       attr: Schema.Struct({
         accountId: Schema.Literal(target.accountId),
         workerName,
@@ -285,11 +326,10 @@ const checkStage = Effect.fnUntraced(function* checkStage(info: Stage) {
       logicalId: Schema.Literal(fqn),
       providerMode: Schema.optional(Schema.Literal('live')),
       removalPolicy: target.production ? Schema.optional(Schema.String) : Schema.Literal('destroy'),
-      status: close
-        ? Schema.Literals(['created', 'updated', 'deleting'])
-        : Schema.Literals(['created', 'updated']),
+      status: close ? Schema.Literals(['created', 'updated', 'updating', 'deleting']) : resumable,
     })
 
+    checkUpdate(row)
     yield* checkResource(row, project, info)
   }
 

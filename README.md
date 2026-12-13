@@ -158,7 +158,7 @@ APP_SERVICE_KEY: ${{ secrets.APP_PRODUCTION_SERVICE_KEY }}
 APP_SERVICE_KEY: ${{ secrets.APP_PREVIEW_SERVICE_KEY }}
 ```
 
-Convex validators are derived from `app-env.ts`. The workflow passes each named input only to its stage, and the stack validates all required values before contacting providers. The built-in production email token keeps its separate mapping. To rotate a value, replace its GitHub secret and start a new run for that stage.
+Convex validators are derived from `app-env.ts`. Checks compare both mapping lists with the declaration, including optional keys. The stack validates required values before contacting providers. The built-in production email token keeps its separate mapping. To rotate a value, replace its GitHub secret and start a new run for that stage.
 
 Use `appSecret('APP_SERVICE_KEY')` from `convex/env.ts` on the Convex side. In a Worker `.server.ts` file, import the Node-compatible environment. [Cloudflare Worker secret bindings](https://developers.cloudflare.com/workers/configuration/secrets/)
 
@@ -184,7 +184,7 @@ To restore Access, set it to `false` and successfully redeploy that PR. Remove a
 
 Closing or merging an eligible PR runs `alchemy destroy` from the trusted `main` workflow. It shares the preview's queue, confirms the PR is still closed, and verifies the recorded resource identities before native Alchemy plans the teardown. A reopen during planning or teardown can race the close. The Worker must be gone before Access is removed. Closing can permanently remove preview data.
 
-For a transient provider or credential error, fix the reported cause and rerun the failed job for that same stage. If the PR reopened during cleanup, close it again and let cleanup finish before reopening it. For an interrupted create, a pending replacement or a resource mismatch, ask an agent to compare the reported stack and stage with the Cloudflare and Convex resource IDs. Verify ownership before approving a repair. The workflow stops on ambiguous state and never adopts resources by name.
+After a transient provider or build failure, fix the reported cause and rerun the failed job for the same stage. Alchemy resumes an update with the recorded resource identity. If the PR reopened during cleanup, close it again and let cleanup finish before reopening it. For an interrupted create, a pending replacement or a resource mismatch, ask an agent to compare the reported stack and stage with the Cloudflare and Convex resource IDs. Verify ownership before approving a repair. The workflow stops on ambiguous state and never adopts resources by name.
 
 A disabled workflow or a missed close event leaves no run to retry. Inspect that stage before clearing `appDomain` or retiring the app. There is no automatic backfill.
 

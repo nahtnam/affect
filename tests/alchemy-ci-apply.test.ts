@@ -214,9 +214,9 @@ globalThis.fetch = async (input, init) => {
 const syntheticDeploy = `const fixture = (resource, create, lookup) => Layer.succeed(resource.Provider, {
     list: () => Effect.succeed([]),
     read: () => Effect.succeed(undefined),
-    diff: () => Effect.succeed({action:'noop'}),
+    diff: ({fqn}) => Effect.succeed({action:process.env.FIXTURE_UPDATE === fqn?'update':'noop'}),
     reconcile: ({news,fqn}) => process.env.FIXTURE_FAIL === fqn
-      ? Effect.die(new Error('simulated create failure'))
+      ? Effect.die(new Error('simulated provider failure'))
       : Effect.sync(() => create(news)),
     delete: () => Effect.die(new Error('unexpected deploy deletion')),
     lookup,
@@ -420,6 +420,50 @@ describe('Alchemy native lifecycle', () => {
     }
   })
 
+  it.each([
+    {
+      next: 'preview',
+      deletesWorker: false,
+      resourceCount: 4,
+      rows: { Website: { status: 'updated' } },
+    },
+    { next: 'close', deletesWorker: true, resourceCount: 0, rows: {} },
+  ] as const)(
+    'resumes a native failed update of an owned Worker on $next',
+    ({ next, deletesWorker, resourceCount, rows }) => {
+      const test = fixture({
+        workerPresent: false,
+        accessPresent: false,
+        'pr-12': {},
+      })
+
+      expect(test.run('preview').status).toBe(0)
+      test.update({ workerPresent: true })
+
+      const result = test.run('preview', { FIXTURE_UPDATE: 'Website', FIXTURE_FAIL: 'Website' })
+      expect(result.status).toBe(1)
+      expect(test.data()['pr-12']).toMatchObject({
+        Website: {
+          status: 'updating',
+          attr: { workerId: 'worker-id' },
+          old: { attr: { workerId: 'worker-id' } },
+        },
+      })
+
+      const retry = test.run(next)
+
+      const stage = Schema.decodeUnknownSync(Schema.JsonObject)(test.data()['pr-12'])
+
+      expect({
+        status: retry.status,
+        deletesWorker: Array.some<string>(String.includes(workerDelete))(retry.requests),
+        resourceCount: Record.keys(stage).length,
+        rows: stage,
+      }).toMatchObject({ status: 0, deletesWorker, resourceCount, rows })
+    },
+    20_000,
+  )
+
   it('closes the exact stage through native deletes', () => {
     const test = fixture({
       workerPresent: false,
@@ -478,7 +522,7 @@ describe('Alchemy native lifecycle', () => {
       const settings = production ? productionEmail : {}
       const first = test.run(mode, { ...settings, FIXTURE_FAIL: 'Website' })
       expect(first.status).toBe(1)
-      expect(first.output).toContain('simulated create failure')
+      expect(first.output).toContain('simulated provider failure')
       expect(test.data()[production ? 'prod' : 'pr-12']).toMatchObject({
         Website: { status: 'creating' },
       })
@@ -616,6 +660,26 @@ describe('Alchemy native lifecycle', () => {
       'pr-12': {
         ...stageRows,
         PreviewAccess: { ...access, status: 'updating', adopting: true, old: access },
+      },
+    },
+    {
+      'pr-12': {
+        ...stageRows,
+        Website: {
+          ...website,
+          status: 'updating',
+          old: { ...website, attr: { ...website.attr, workerId: 'unrelated' } },
+        },
+      },
+    },
+    {
+      'pr-12': {
+        ...stageRows,
+        Website: {
+          ...website,
+          status: 'updating',
+          old: { ...website, props: { name: worker, namespace: 'foreign' } },
+        },
       },
     },
     {
