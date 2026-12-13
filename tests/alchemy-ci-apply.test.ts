@@ -136,8 +136,9 @@ globalThis.fetch = async (input, init) => {
   const path = url.pathname.replace('/client/v4/accounts/' + data.accountId, '')
   const method = req.method
   record(method + ' ' + path + url.search)
-  if (process.env.CLOUDFLARE_API_TOKEN || process.env.CONVEX_ACCESS_TOKEN || process.env.AFFECT_EMAIL_TOKEN ||
-      process.env.AFFECT_PREVIEW_EMAILS || process.env.APP_SECRET_00 || process.env.AFFECT_APP_SLOT_KEYS || process.env.GH_TOKEN) {
+  if (process.env.CLOUDFLARE_API_TOKEN || process.env.CONVEX_ACCESS_TOKEN ||
+      process.env.ALCHEMY_CLOUDFLARE_API_TOKEN || process.env.ALCHEMY_CONVEX_ACCESS_TOKEN || process.env.CLOUDFLARE_EMAIL_TOKEN ||
+      process.env.ALCHEMY_ACCESS_EMAILS || process.env.APP_SECRET_00 || process.env.AFFECT_APP_SLOT_KEYS || process.env.GH_TOKEN) {
     throw new Error('Inherited provider token')
   }
   if (path === '/repos/test/affect/pulls/12') {
@@ -302,7 +303,7 @@ export const appEnv = {
   write('offline.ts', offline)
   write('alchemy.run.ts', "import './offline'\nexport { default } from './stack'")
   const stackSource = readFileSync(path.join(source, 'alchemy.run.ts'), 'utf-8')
-  write('.env', 'AFFECT_EMAIL_TOKEN=unexpected\n')
+  write('.env', 'CLOUDFLARE_EMAIL_TOKEN=unexpected\n')
   json('.alchemy/version-check.json', { checkedAt: Date.now() })
   json('.alchemy/profiles/default/state-stores/cloudflare.json', {
     stores: {
@@ -401,9 +402,9 @@ export const appEnv = {
           GITHUB_REPOSITORY_OWNER: 'test',
           GITHUB_REPOSITORY_ID: '105',
           ALCHEMY_STAGE: stage,
-          CLOUDFLARE_ACCOUNT_ID: accountId,
-          CLOUDFLARE_API_TOKEN: 'synthetic',
-          CONVEX_ACCESS_TOKEN: 'synthetic',
+          ALCHEMY_CLOUDFLARE_ACCOUNT_ID: accountId,
+          ALCHEMY_CLOUDFLARE_API_TOKEN: 'fixture-provisioning',
+          ALCHEMY_CONVEX_ACCESS_TOKEN: 'fixture-team',
           ...(close
             ? { GH_TOKEN: 'synthetic' }
             : {
@@ -454,7 +455,7 @@ const interrupted = (mode: 'production' | 'preview', fail: string) => {
     ...(production && { worker: 'affect', prod: {} }),
   })
 
-  const settings = production ? { AFFECT_EMAIL_TOKEN: 'synthetic' } : {}
+  const settings = production ? { CLOUDFLARE_EMAIL_TOKEN: 'synthetic' } : {}
   const first = test.run(mode, { ...settings, FIXTURE_FAIL: fail })
   expect(first.status).toBe(1)
   expect(first.output).toContain('simulated create failure')
@@ -883,7 +884,7 @@ describe('Alchemy native lifecycle', () => {
       worker: 'affect',
       workerPresent: false,
       prod: { Project: project, Unknown: backend },
-    }).run('production', { AFFECT_EMAIL_TOKEN: 'synthetic' })
+    }).run('production', { CLOUDFLARE_EMAIL_TOKEN: 'synthetic' })
 
     expect(result.status).toBe(1)
     expect(result.output).toContain('unowned Alchemy state')
@@ -893,9 +894,43 @@ describe('Alchemy native lifecycle', () => {
   it('rejects missing production inputs before the first network read', () => {
     const result = fixture().run('production')
     expect(result.status).toBe(1)
-    expect(result.output).toContain('AFFECT_EMAIL_TOKEN')
+    expect(result.output).toContain('CLOUDFLARE_EMAIL_TOKEN')
     expect(result.requests).toStrictEqual([])
   }, 20_000)
+
+  it.each([
+    [
+      'ALCHEMY_CLOUDFLARE_ACCOUNT_ID',
+      { ALCHEMY_CLOUDFLARE_ACCOUNT_ID: undefined, CLOUDFLARE_ACCOUNT_ID: accountId },
+    ],
+    [
+      'ALCHEMY_CLOUDFLARE_API_TOKEN',
+      { ALCHEMY_CLOUDFLARE_API_TOKEN: undefined, CLOUDFLARE_API_TOKEN: 'fixture-old' },
+    ],
+    [
+      'ALCHEMY_CONVEX_ACCESS_TOKEN',
+      { ALCHEMY_CONVEX_ACCESS_TOKEN: undefined, CONVEX_ACCESS_TOKEN: 'fixture-old' },
+    ],
+    [
+      'CLOUDFLARE_EMAIL_TOKEN',
+      {
+        CLOUDFLARE_EMAIL_TOKEN: undefined,
+        AFFECT_EMAIL_TOKEN: 'fixture-old',
+        CLOUDFLARE_API_TOKEN: 'fixture-old',
+      },
+    ],
+    ['separate CLOUDFLARE_EMAIL_TOKEN', { CLOUDFLARE_EMAIL_TOKEN: 'fixture-provisioning' }],
+  ] as const)('rejects legacy or shared credentials and requires %s', (message, override) => {
+    const result = fixture().run(
+      'production',
+      { CLOUDFLARE_EMAIL_TOKEN: 'synthetic', ...override },
+      true,
+    )
+
+    expect([result.status, result.requests]).toStrictEqual([1, []])
+    expect(result.output).toContain(message)
+    expect(result.output).not.toMatch(/fixture-old|fixture-provisioning/u)
+  })
 
   it('validates application secrets before first-run state setup or a preview write', () => {
     for (const mode of ['production', 'preview'] as const) {
@@ -903,7 +938,7 @@ describe('Alchemy native lifecycle', () => {
 
       for (const value of ['', 'invalid-secret']) {
         const result = test.run(mode, {
-          ...(mode === 'production' && { AFFECT_EMAIL_TOKEN: 'synthetic' }),
+          ...(mode === 'production' && { CLOUDFLARE_EMAIL_TOKEN: 'synthetic' }),
           APP_SECRET_00: value,
         })
 
@@ -917,13 +952,13 @@ describe('Alchemy native lifecycle', () => {
 
   it('validates production inputs without opening any provider connection', () => {
     const test = fixture({ missing: true })
-    const valid = test.run('production', { AFFECT_EMAIL_TOKEN: 'synthetic' }, true)
+    const valid = test.run('production', { CLOUDFLARE_EMAIL_TOKEN: 'synthetic' }, true)
 
     expect([valid.status, valid.requests]).toStrictEqual([0, []])
 
     const stale = test.run(
       'production',
-      { AFFECT_EMAIL_TOKEN: 'synthetic', AFFECT_APP_SLOT_KEYS: '["OLD_SERVICE"]' },
+      { CLOUDFLARE_EMAIL_TOKEN: 'synthetic', AFFECT_APP_SLOT_KEYS: '["OLD_SERVICE"]' },
       true,
     )
 
@@ -933,14 +968,17 @@ describe('Alchemy native lifecycle', () => {
 
   it('protects all production resources and persists protection even on an unchanged plan', () => {
     const test = fixture({ worker: 'affect', workerPresent: false, prod: {} })
-    const settings = { AFFECT_EMAIL_TOKEN: 'synthetic' }
+    const settings = { CLOUDFLARE_EMAIL_TOKEN: 'synthetic' }
     const first = test.run('production', settings)
     expect(first.status).toBe(0)
     const { prod } = test.data()
     const expected = { removalPolicy: 'protect' }
     expect(prod).toMatchObject({
       Project: expected,
-      Backend: expected,
+      Backend: {
+        ...expected,
+        props: { env: { CLOUDFLARE_API_TOKEN: { __redacted__: 'synthetic' } } },
+      },
       AuthSecret: expected,
       Website: expected,
       Mail: expected,
@@ -985,7 +1023,7 @@ describe('Alchemy native lifecycle', () => {
 
   it('deploys one named preview in the recorded project and restores private Access', () => {
     const test = fixture({ workerPresent: false, accessPresent: false, 'pr-12': {} })
-    const first = test.run('preview', { AFFECT_PREVIEW_PUBLIC: 'TRUE' })
+    const first = test.run('preview', { PUBLIC_PREVIEW: 'TRUE' })
     expect(first.status).toBe(0)
     const privatePolicy = [{ decision: 'allow', include: [{ cloudflareAccountMember: accountId }] }]
     expect(test.data()['pr-12']).toMatchObject({
@@ -1013,8 +1051,8 @@ describe('Alchemy native lifecycle', () => {
       ),
     ).toStrictEqual(['AuthSecret', 'Backend', 'PreviewAccess', 'Website'])
 
-    for (const settings of [{ AFFECT_PREVIEW_PUBLIC: 'false' }, {}]) {
-      const bypass = test.run('preview', { AFFECT_PREVIEW_PUBLIC: 'true' })
+    for (const settings of [{ PUBLIC_PREVIEW: 'false' }, {}]) {
+      const bypass = test.run('preview', { PUBLIC_PREVIEW: 'true' })
       expect({ status: bypass.status, app: test.data()['app'] }).toMatchObject({
         status: 0,
         app: { policies: [{ decision: 'bypass', include: [{ everyone: {} }] }] },

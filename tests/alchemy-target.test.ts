@@ -28,7 +28,7 @@ const production = {
   GITHUB_REPOSITORY_ID: '612',
   GITHUB_REPOSITORY_OWNER: 'example-org',
   ALCHEMY_STAGE: 'prod',
-  CLOUDFLARE_ACCOUNT_ID: prodAccount,
+  ALCHEMY_CLOUDFLARE_ACCOUNT_ID: prodAccount,
 }
 
 const preview = {
@@ -106,7 +106,7 @@ describe(actionsTarget, () => {
 
   it.each([
     { GITHUB_REPOSITORY_ID: '' },
-    { CLOUDFLARE_ACCOUNT_ID: 'invalid' },
+    { ALCHEMY_CLOUDFLARE_ACCOUNT_ID: 'invalid' },
     { ALCHEMY_STAGE: 'pr-0' },
   ])('rejects invalid target identity %j', (overrides) => {
     expect(() => target({ ...production, ...overrides }, domain)).toThrow('target')
@@ -118,7 +118,7 @@ describe(actionsTarget, () => {
       worker: `${project}-${stage}`,
       previewAccess: { kind: 'cloudflare' },
     })
-    expect(target({ ...preview, AFFECT_PREVIEW_EMAILS: 'dev@example.test' }, domain)).toMatchObject(
+    expect(target({ ...preview, ALCHEMY_ACCESS_EMAILS: 'dev@example.test' }, domain)).toMatchObject(
       {
         previewAccess: { kind: 'email', emails: ['dev@example.test'] },
       },
@@ -126,8 +126,8 @@ describe(actionsTarget, () => {
   })
 
   it('rejects invalid Access recipients before planning', () => {
-    expect(() => target({ ...preview, AFFECT_PREVIEW_EMAILS: '*' }, domain)).toThrow(
-      'AFFECT_ACCESS_EMAILS',
+    expect(() => target({ ...preview, ALCHEMY_ACCESS_EMAILS: '*' }, domain)).toThrow(
+      'ALCHEMY_ACCESS_EMAILS',
     )
   })
 })

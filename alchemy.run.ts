@@ -36,7 +36,7 @@ import {
 
 const target = actionsTarget({ env, domain: appDomain })
 
-delete env['AFFECT_PREVIEW_EMAILS']
+delete env['ALCHEMY_ACCESS_EMAILS']
 
 const request = checkedRequest({
   target,
@@ -56,12 +56,12 @@ const token = (key: string) => {
 }
 
 // Pass credentials through provider layers so build subprocesses cannot inherit them.
-const cloudflare = token('CLOUDFLARE_API_TOKEN')
-const convex = token('CONVEX_ACCESS_TOKEN')
+const cloudflare = token('ALCHEMY_CLOUDFLARE_API_TOKEN')
+const convex = token('ALCHEMY_CONVEX_ACCESS_TOKEN')
 
-delete env['CLOUDFLARE_API_TOKEN']
+delete env['ALCHEMY_CLOUDFLARE_API_TOKEN']
 
-delete env['CONVEX_ACCESS_TOKEN']
+delete env['ALCHEMY_CONVEX_ACCESS_TOKEN']
 
 const optionalSetting = (name: string) => (env[name] === '' ? undefined : env[name])
 
@@ -69,9 +69,9 @@ const settings = request.close
   ? undefined
   : readAlchemyEnv({
       env: {
-        AFFECT_EMAIL_FROM_NAME: optionalSetting('AFFECT_EMAIL_FROM_NAME'),
-        AFFECT_POSTHOG_HOST: optionalSetting('AFFECT_POSTHOG_HOST'),
-        AFFECT_POSTHOG_KEY: optionalSetting('AFFECT_POSTHOG_KEY'),
+        EMAIL_FROM_NAME: optionalSetting('EMAIL_FROM_NAME'),
+        POSTHOG_HOST: optionalSetting('POSTHOG_HOST'),
+        POSTHOG_KEY: optionalSetting('POSTHOG_KEY'),
       },
       production: target.production,
     })
@@ -86,7 +86,11 @@ const bindings = request.close
 
 const emailToken = target.production ? alchemyEmailToken(env) : undefined
 
-delete env['AFFECT_EMAIL_TOKEN']
+delete env['CLOUDFLARE_EMAIL_TOKEN']
+
+if (emailToken !== undefined && Redacted.value(emailToken) === cloudflare) {
+  throw new Error('Use a separate CLOUDFLARE_EMAIL_TOKEN for production email delivery.')
+}
 
 // Run this entry directly to validate inputs without loading state or calling providers.
 // The native Alchemy CLI imports the module to deploy or destroy the stack.
@@ -122,7 +126,7 @@ if (verifyClosure !== undefined) {
   await Effect.runPromise(verifyClosure)
 }
 
-const publicPreview = !target.production && env['AFFECT_PREVIEW_PUBLIC'] === 'true'
+const publicPreview = !target.production && env['PUBLIC_PREVIEW'] === 'true'
 const redactBindings = Record.map((value: string) => Redacted.make(value))
 
 const managedEmail = Effect.fnUntraced(function* managedEmail(zoneId: string) {

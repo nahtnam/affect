@@ -334,7 +334,7 @@ describe(readAlchemyAppBindings, () => {
 describe('Alchemy application inputs', () => {
   it('disables app email in previews even if a production delivery token is available', () => {
     const settings = readAlchemyEnv({
-      env: { AFFECT_EMAIL_TOKEN: 'fixture-production-token' },
+      env: { CLOUDFLARE_EMAIL_TOKEN: 'fixture-production-token' },
       production: false,
     })
 
@@ -346,8 +346,10 @@ describe('Alchemy application inputs', () => {
   })
 
   it('requires a nonblank production email token and redacts its value', () => {
-    expect(() => alchemyEmailToken({ AFFECT_EMAIL_TOKEN: '  ' })).toThrow('AFFECT_EMAIL_TOKEN')
-    expect(alchemyEmailToken({ AFFECT_EMAIL_TOKEN: 'fixture-production-token' })).toStrictEqual(
+    expect(() => alchemyEmailToken({ CLOUDFLARE_EMAIL_TOKEN: '  ' })).toThrow(
+      'CLOUDFLARE_EMAIL_TOKEN',
+    )
+    expect(alchemyEmailToken({ CLOUDFLARE_EMAIL_TOKEN: 'fixture-production-token' })).toStrictEqual(
       productionEmail.token,
     )
   })
@@ -355,13 +357,13 @@ describe('Alchemy application inputs', () => {
   it('requires the PostHog settings as a pair', () => {
     expect(() =>
       readAlchemyEnv({
-        env: { AFFECT_POSTHOG_HOST: 'https://events.example.test' },
+        env: { POSTHOG_HOST: 'https://events.example.test' },
         production: true,
       }),
-    ).toThrow('Set both AFFECT_POSTHOG_HOST and AFFECT_POSTHOG_KEY, or omit both.')
-    expect(() =>
-      readAlchemyEnv({ env: { AFFECT_POSTHOG_KEY: 'fixture-key' }, production: true }),
-    ).toThrow('Set both AFFECT_POSTHOG_HOST and AFFECT_POSTHOG_KEY, or omit both.')
+    ).toThrow('Set both POSTHOG_HOST and POSTHOG_KEY, or omit both.')
+    expect(() => readAlchemyEnv({ env: { POSTHOG_KEY: 'fixture-key' }, production: true })).toThrow(
+      'Set both POSTHOG_HOST and POSTHOG_KEY, or omit both.',
+    )
   })
 
   it.each([
@@ -376,11 +378,11 @@ describe('Alchemy application inputs', () => {
   ])('rejects a PostHog URL with $kind', ({ host }) => {
     expect(() =>
       readAlchemyEnv({
-        env: { AFFECT_POSTHOG_HOST: host, AFFECT_POSTHOG_KEY: 'fixture-key' },
+        env: { POSTHOG_HOST: host, POSTHOG_KEY: 'fixture-key' },
         production: true,
       }),
     ).toThrow(
-      /^AFFECT_POSTHOG_HOST must be an HTTPS origin without credentials, a path, a query, or a fragment\.$/u,
+      /^POSTHOG_HOST must be an HTTPS origin without credentials, a path, a query, or a fragment\.$/u,
     )
   })
 
@@ -390,12 +392,10 @@ describe('Alchemy application inputs', () => {
   ])('rejects a $kind PostHog key', ({ key }) => {
     expect(() =>
       readAlchemyEnv({
-        env: { AFFECT_POSTHOG_HOST: 'https://events.example.test', AFFECT_POSTHOG_KEY: key },
+        env: { POSTHOG_HOST: 'https://events.example.test', POSTHOG_KEY: key },
         production: true,
       }),
-    ).toThrow(
-      /^AFFECT_POSTHOG_KEY must be a nonblank PostHog project key without control characters\.$/u,
-    )
+    ).toThrow(/^POSTHOG_KEY must be a nonblank PostHog project key without control characters\.$/u)
   })
 })
 
@@ -431,9 +431,9 @@ describe('Alchemy application bindings', () => {
   it('copies only allowlisted settings to Vite, even with ambient credentials', () => {
     const settings = readAlchemyEnv({
       env: {
-        AFFECT_EMAIL_FROM_NAME: '  Affect Team  ',
-        AFFECT_POSTHOG_HOST: 'https://Events.example.test:443/',
-        AFFECT_POSTHOG_KEY: '  fixture-public-key  ',
+        EMAIL_FROM_NAME: '  Affect Team  ',
+        POSTHOG_HOST: 'https://Events.example.test:443/',
+        POSTHOG_KEY: '  fixture-public-key  ',
         CLOUDFLARE_API_TOKEN: 'fixture-provider-token',
         PREVIEW_INBOX_SECRET: 'fixture-inbox-secret',
         VITE_UNRELATED: 'fixture-unrelated',

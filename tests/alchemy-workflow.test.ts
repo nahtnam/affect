@@ -13,6 +13,8 @@ const expression = (body: string) => `\${{ ${body} }}`
 const matches = (source: string, pattern: RegExp) =>
   Array.map(Array.fromIterable(String.matchAll(pattern)(source)), ([value]) => String.trim(value))
 
+const mappedSecrets = (job: string) => matches(job, /(?<=secrets\.)\w+/gu)
+
 describe('Alchemy workflow', () => {
   it.each([
     ['PRODUCTION', production, 'prod'],
@@ -49,6 +51,46 @@ describe('Alchemy workflow', () => {
     )
   })
 
+  it('selects provisioning and runtime secrets by role without legacy fallbacks', () => {
+    const providers = ['ALCHEMY_CLOUDFLARE_API_TOKEN', 'ALCHEMY_CONVEX_ACCESS_TOKEN']
+
+    expect(mappedSecrets(production)).toStrictEqual([
+      ...providers,
+      'CLOUDFLARE_EMAIL_TOKEN',
+      'ALCHEMY_GITHUB_ADMIN_TOKEN',
+      'AFFECT_PRODUCTION_APP_SECRETS',
+    ])
+    expect(mappedSecrets(preview)).toStrictEqual([
+      ...providers,
+      'ALCHEMY_ACCESS_EMAILS',
+      'AFFECT_PREVIEW_APP_SECRETS',
+    ])
+    expect(mappedSecrets(close)).toStrictEqual(providers)
+
+    for (const name of [...providers, 'CLOUDFLARE_EMAIL_TOKEN', 'ALCHEMY_ACCESS_EMAILS']) {
+      expect(alchemy).toContain(`${name}: ${expression(`secrets.${name}`)}`)
+    }
+  })
+
+  it('maps only the selected account and optional app variables', () => {
+    expect(close).toContain("vars.ALCHEMY_CLOUDFLARE_ACCOUNT_ID != ''")
+    expect(alchemy).toContain(
+      `ALCHEMY_CLOUDFLARE_ACCOUNT_ID: ${expression('vars.ALCHEMY_CLOUDFLARE_ACCOUNT_ID')}`,
+    )
+
+    expect(alchemy).toContain(`EMAIL_FROM_NAME: ${expression('vars.EMAIL_FROM_NAME')}`)
+
+    for (const key of ['HOST', 'KEY']) {
+      expect(alchemy).toContain(
+        `POSTHOG_${key}: ${expression(`vars[format('{0}_POSTHOG_${key}', inputs.stage == 'prod' && 'PRODUCTION' || 'PREVIEW')]`)}`,
+      )
+    }
+
+    expect(alchemy).not.toMatch(
+      /vars\.AFFECT_|secrets\.(?:CLOUDFLARE_API_TOKEN|CONVEX_ACCESS_TOKEN|AFFECT_(?!LEGACY_CONFIG))/u,
+    )
+  })
+
   it('keeps both deployment actions on the guarded native CLI', () => {
     expect(matches(alchemy, /^ +run: bunx --no-install alchemy .*$/gmu)).toStrictEqual([
       'run: bunx --no-install alchemy deploy --no-input --yes --env-file /dev/null --stage "$ALCHEMY_STAGE"',
@@ -64,18 +106,18 @@ describe('Alchemy workflow', () => {
 
     expect(validate).toContain('run: bun --no-env-file alchemy.run.ts deploy')
     expect(repo).toMatch(
-      /needs: production-inputs.*steps:.*AFFECT_GITHUB_ADMIN_TOKEN.*--method PUT.*--method PATCH/su,
+      /needs: production-inputs.*steps:.*ALCHEMY_GITHUB_ADMIN_TOKEN.*--method PUT.*--method PATCH/su,
     )
     expect(repo).not.toMatch(/checkout|setup-bun|bun(?:x)? /u)
     expect(deploy).toMatch(
       /needs: repository.*inputs\.stage != 'prod' \|\| needs\.repository\.outputs\.configured == 'true'/su,
     )
-    expect(deploy).not.toContain('AFFECT_GITHUB_ADMIN_TOKEN')
+    expect(deploy).not.toContain('ALCHEMY_GITHUB_ADMIN_TOKEN')
   })
 
   it('selects only the current PR visibility variable and excludes production credentials', () => {
     expect(alchemy).toContain(
-      `AFFECT_PREVIEW_PUBLIC: ${expression("inputs.stage != 'prod' && vars[format('PUBLIC_PREVIEW_PR_{0}', github.event.number)] || ''")}`,
+      `PUBLIC_PREVIEW: ${expression("inputs.stage != 'prod' && vars[format('PUBLIC_PREVIEW_PR_{0}', github.event.number)] || ''")}`,
     )
     expect(preview).not.toMatch(/PRODUCTION|ADMIN_TOKEN|EMAIL_TOKEN/u)
   })
@@ -95,10 +137,6 @@ describe('Alchemy workflow', () => {
     expect(alchemy).toContain(`ref: ${expression('github.sha')}`)
     expect(close).toContain('github.event.pull_request.head.repo.id == github.event.repository.id')
     expect(close).toMatch(/concurrency: \*preview-queue.*destroy: true/su)
-    expect(matches(close, /secrets\.\w+/gu)).toStrictEqual([
-      'secrets.CLOUDFLARE_API_TOKEN',
-      'secrets.CONVEX_ACCESS_TOKEN',
-    ])
   })
 
   it('checks trusted deployment configuration before installing or destroying a preview', () => {

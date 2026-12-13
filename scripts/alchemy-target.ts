@@ -131,15 +131,15 @@ const previewAccess = (input: string | undefined) => {
   const emails = Array.map(String.trim)(String.split(input, ','))
 
   if (!Array.every(isPreviewEmailAddress)(emails)) {
-    throw new Error('AFFECT_ACCESS_EMAILS must contain full email addresses.')
+    throw new Error('ALCHEMY_ACCESS_EMAILS must contain full email addresses.')
   }
 
   return { kind: 'email' as const, emails }
 }
 
 export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain: string }) => {
-  if ((env['CLOUDFLARE_ACCOUNT_ID'] ?? '') === '') {
-    throw new Error('Set the GitHub Actions variable CLOUDFLARE_ACCOUNT_ID for this app.')
+  if ((env['ALCHEMY_CLOUDFLARE_ACCOUNT_ID'] ?? '') === '') {
+    throw new Error('Set the GitHub Actions variable ALCHEMY_CLOUDFLARE_ACCOUNT_ID for this app.')
   }
 
   const project = pipe(
@@ -154,7 +154,7 @@ export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain:
     project,
     owner: env['GITHUB_REPOSITORY_OWNER'],
     repositoryId: env['GITHUB_REPOSITORY_ID'],
-    accountId: env['CLOUDFLARE_ACCOUNT_ID'],
+    accountId: env['ALCHEMY_CLOUDFLARE_ACCOUNT_ID'],
     stage: env['ALCHEMY_STAGE'],
   })
 
@@ -194,7 +194,7 @@ export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain:
     repository,
     production: false as const,
     worker: `${project}-${target.stage}`,
-    previewAccess: previewAccess(env['AFFECT_PREVIEW_EMAILS']),
+    previewAccess: previewAccess(env['ALCHEMY_ACCESS_EMAILS']),
   }
 }
 

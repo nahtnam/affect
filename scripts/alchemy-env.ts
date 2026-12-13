@@ -24,22 +24,22 @@ const httpsOrigin = singleLine
 
 const inputs = {
   senderName: {
-    name: 'AFFECT_EMAIL_FROM_NAME',
+    name: 'EMAIL_FROM_NAME',
     schema: trimmedLine,
     requirement: 'be a sender name without control characters or line separators',
   },
   posthogHost: {
-    name: 'AFFECT_POSTHOG_HOST',
+    name: 'POSTHOG_HOST',
     schema: httpsOrigin,
     requirement: 'be an HTTPS origin without credentials, a path, a query, or a fragment',
   },
   posthogKey: {
-    name: 'AFFECT_POSTHOG_KEY',
+    name: 'POSTHOG_KEY',
     schema: token,
     requirement: 'be a nonblank PostHog project key without control characters',
   },
   productionToken: {
-    name: 'AFFECT_EMAIL_TOKEN',
+    name: 'CLOUDFLARE_EMAIL_TOKEN',
     schema: emailToken,
     requirement: 'be a nonblank Email Sending token without control characters',
   },

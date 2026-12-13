@@ -11,15 +11,15 @@ on:
       destroy:
         type: boolean
     secrets:
-      CLOUDFLARE_API_TOKEN:
+      ALCHEMY_CLOUDFLARE_API_TOKEN:
         required: true
-      CONVEX_ACCESS_TOKEN:
+      ALCHEMY_CONVEX_ACCESS_TOKEN:
         required: true
-      AFFECT_EMAIL_TOKEN:
+      CLOUDFLARE_EMAIL_TOKEN:
         required: false
-      AFFECT_GITHUB_ADMIN_TOKEN:
+      ALCHEMY_GITHUB_ADMIN_TOKEN:
         required: false
-      AFFECT_PREVIEW_EMAILS:
+      ALCHEMY_ACCESS_EMAILS:
         required: false
       AFFECT_LEGACY_CONFIG:
         required: false
@@ -106,15 +106,15 @@ jobs:
       - name: Validate production inputs
         if: steps.main.outputs.current == 'true'
         env: &deployment-inputs
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CONVEX_ACCESS_TOKEN: ${{ secrets.CONVEX_ACCESS_TOKEN }}
-          AFFECT_EMAIL_TOKEN: ${{ secrets.AFFECT_EMAIL_TOKEN }}
-          AFFECT_EMAIL_FROM_NAME: ${{ vars.AFFECT_EMAIL_FROM_NAME }}
-          AFFECT_PREVIEW_EMAILS: ${{ secrets.AFFECT_PREVIEW_EMAILS }}
-          AFFECT_PREVIEW_PUBLIC: ${{ inputs.stage != 'prod' && vars[format('PUBLIC_PREVIEW_PR_{0}', github.event.number)] || '' }}
-          AFFECT_POSTHOG_HOST: ${{ vars[format('AFFECT_{0}_POSTHOG_HOST', inputs.stage == 'prod' && 'PRODUCTION' || 'PREVIEW')] }}
-          AFFECT_POSTHOG_KEY: ${{ vars[format('AFFECT_{0}_POSTHOG_KEY', inputs.stage == 'prod' && 'PRODUCTION' || 'PREVIEW')] }}
+          ALCHEMY_CLOUDFLARE_ACCOUNT_ID: ${{ vars.ALCHEMY_CLOUDFLARE_ACCOUNT_ID }}
+          ALCHEMY_CLOUDFLARE_API_TOKEN: ${{ secrets.ALCHEMY_CLOUDFLARE_API_TOKEN }}
+          ALCHEMY_CONVEX_ACCESS_TOKEN: ${{ secrets.ALCHEMY_CONVEX_ACCESS_TOKEN }}
+          CLOUDFLARE_EMAIL_TOKEN: ${{ secrets.CLOUDFLARE_EMAIL_TOKEN }}
+          EMAIL_FROM_NAME: ${{ vars.EMAIL_FROM_NAME }}
+          ALCHEMY_ACCESS_EMAILS: ${{ secrets.ALCHEMY_ACCESS_EMAILS }}
+          PUBLIC_PREVIEW: ${{ inputs.stage != 'prod' && vars[format('PUBLIC_PREVIEW_PR_{0}', github.event.number)] || '' }}
+          POSTHOG_HOST: ${{ vars[format('{0}_POSTHOG_HOST', inputs.stage == 'prod' && 'PRODUCTION' || 'PREVIEW')] }}
+          POSTHOG_KEY: ${{ vars[format('{0}_POSTHOG_KEY', inputs.stage == 'prod' && 'PRODUCTION' || 'PREVIEW')] }}
           AFFECT_HAS_LEGACY_APP_SECRETS: ${{ secrets.AFFECT_LEGACY_CONFIG == 'present' }}
           AFFECT_APP_SLOT_KEYS: ${{ inputs.keys }}
           APP_SECRET_00: ${{ secrets.APP_SECRET_00 }}
@@ -149,10 +149,10 @@ jobs:
         if: steps.main.outputs.current == 'true'
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.AFFECT_GITHUB_ADMIN_TOKEN }}
+          GH_TOKEN: ${{ secrets.ALCHEMY_GITHUB_ADMIN_TOKEN }}
         run: |
           if [[ -z "$GH_TOKEN" ]]; then
-            echo 'Configure AFFECT_GITHUB_ADMIN_TOKEN for this repository.' >&2
+            echo 'Configure ALCHEMY_GITHUB_ADMIN_TOKEN for this repository.' >&2
             exit 1
           fi
           repo="repos/$GITHUB_REPOSITORY"
@@ -262,7 +262,7 @@ jobs:
         if: steps.close.outputs.configured == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CONVEX_ACCESS_TOKEN: ${{ secrets.CONVEX_ACCESS_TOKEN }}
+          ALCHEMY_CLOUDFLARE_ACCOUNT_ID: ${{ vars.ALCHEMY_CLOUDFLARE_ACCOUNT_ID }}
+          ALCHEMY_CLOUDFLARE_API_TOKEN: ${{ secrets.ALCHEMY_CLOUDFLARE_API_TOKEN }}
+          ALCHEMY_CONVEX_ACCESS_TOKEN: ${{ secrets.ALCHEMY_CONVEX_ACCESS_TOKEN }}
         run: bunx --no-install alchemy destroy --no-input --yes --env-file /dev/null --stage "$ALCHEMY_STAGE"

@@ -19,35 +19,44 @@ Use a private, non-fork repository with `main` as its default branch. A checked 
 
 **Trust the writers first.** Anyone who can change workflows can reference the Actions secrets available to that repository. Keep secret access for forks disabled. The shipped preview job selects only preview app secrets and excludes production email and GitHub administration credentials. Both stages use the same provider tokens, which can reach production resources in the selected Cloudflare account and Convex team. The state store also holds sensitive runtime settings. Stage selection does not isolate provider permissions. [GitHub Actions secure use](https://docs.github.com/en/actions/reference/security/secure-use)
 
-#### Configure the organization once
+From a directory with a configured Git identity and access to the template, create the app. Substitute the template URL, owner and slug throughout. To try the app before deployment, see [Run locally without secrets](#run-locally-without-secrets).
 
-Use a GitHub organization whose plan supports Actions settings in private repositories. Allow Actions to create and approve pull requests in the organization and leave the default token permissions at the intended level. New repositories inherit the pull request setting. Set the following settings once and grant access to private repositories in the trusted app organization. If the organization contains other repositories, use selected access and enroll each app explicitly. Personal repositories and private GitHub Free repositories use these same names at repository scope. [Organization Actions policy](https://docs.github.com/en/organizations/managing-organization-settings/disabling-or-limiting-github-actions-for-your-organization) · [Actions secrets and scope](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)
+```sh
+bunx patchworks@0.1.5 create https://github.com/OWNER/affect harbor-pine --branch main
+cd harbor-pine
+gh repo create OWNER/harbor-pine --private --source=. --remote=origin
+```
 
-| Setting                            | Purpose                                                                                                               |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| Variable `CLOUDFLARE_ACCOUNT_ID`   | Select the Cloudflare account.                                                                                        |
-| Secret `CLOUDFLARE_API_TOKEN`      | Workers, state, zone reads, DNS, Email Sending setup and Access in the intended account and zones.                    |
-| Secret `CONVEX_ACCESS_TOKEN`       | Team token for the Convex project and deployments.                                                                    |
-| Secret `AFFECT_EMAIL_TOKEN`        | Production Email Sending Write on the Cloudflare account.                                                             |
-| Secret `AFFECT_GITHUB_ADMIN_TOKEN` | Fine-grained repository Administration write for the app repositories.                                                |
-| Secret `PATCHWORKS_TOKEN`          | Template Contents read, app Contents and Pull requests write, and app Workflows write when applying workflow updates. |
+#### Configure repository Actions
 
-Repository Administration write grants broader control than the preferences applied here. Scope that token to the trusted app repositories and keep it separate from the Patchworks credential. Automatic access for future repositories requires an organization secret policy and a token scope that both include those repositories. The repository preferences job runs only after validating production inputs and runs without a checkout or build. It preserves default workflow token permissions and fails before provider deployment if the organization blocks the requested PR setting. [GitHub workflow permissions API](https://docs.github.com/en/rest/actions/permissions#set-default-workflow-permissions-for-a-repository)
+Before the first deployment, open **Settings → Secrets and variables → Actions** in the app repository. Add these repository secrets and one variable. Personal repositories work too.
 
-Configure the Cloudflare account’s workers.dev namespace and Access identity provider. To use an existing one-time PIN provider, set `AFFECT_ACCESS_EMAILS` to comma-separated full email addresses as an Actions secret. Keep app-specific settings at repository scope. Optional variables include `AFFECT_EMAIL_FROM_NAME` and `AFFECT_PRODUCTION_POSTHOG_HOST` / `AFFECT_PRODUCTION_POSTHOG_KEY` or their `AFFECT_PREVIEW_` equivalents. Use an HTTPS origin and a public project key for PostHog.
+| Type     | Name                            | Used for                                                    |
+| -------- | ------------------------------- | ----------------------------------------------------------- |
+| Secret   | `ALCHEMY_GITHUB_ADMIN_TOKEN`    | Repository preferences on production runs only.             |
+| Secret   | `ALCHEMY_CLOUDFLARE_API_TOKEN`  | Provisioning Cloudflare resources and cleaning up previews. |
+| Variable | `ALCHEMY_CLOUDFLARE_ACCOUNT_ID` | Selecting the Cloudflare account.                           |
+| Secret   | `ALCHEMY_CONVEX_ACCESS_TOKEN`   | Managing the Convex project and deployments.                |
+| Secret   | `CLOUDFLARE_EMAIL_TOKEN`        | Sending application email in production only.               |
 
-#### Create, configure, then push
+For private previews, the default Access policy admits Cloudflare account members. To use one-time PINs instead, add the optional secret `ALCHEMY_ACCESS_EMAILS` with comma-separated full email addresses.
 
-1. From a directory with a configured Git identity and access to the template, create the app. Substitute the template URL, owner and slug throughout. To try the app before deployment, see [Run locally without secrets](#run-locally-without-secrets).
+Optional app variables are `EMAIL_FROM_NAME` and a PostHog pair per stage. Set `PRODUCTION_POSTHOG_HOST` and `PRODUCTION_POSTHOG_KEY` for production or `PREVIEW_POSTHOG_HOST` and `PREVIEW_POSTHOG_KEY` for previews. Use an HTTPS origin and a public project key.
 
-   ```sh
-   bunx patchworks@0.1.5 create https://github.com/OWNER/affect harbor-pine --branch main
-   cd harbor-pine
-   gh repo create OWNER/harbor-pine --private --source=. --remote=origin
-   ```
+**Optional organization reuse.** If several trusted repositories use the same accounts, you can share any of the table entries, including `CLOUDFLARE_EMAIL_TOKEN`, or the preview email list through GitHub organization Actions settings. Restrict access to trusted repositories. Both the Actions access policy and each token's scope must cover each app. Keep app-specific values in the repository. Private repositories on GitHub Free need repository settings. [GitHub Actions secrets and scope](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)
 
-2. For deployment, set `appName` (for example, `Harbor & Pine`) and `appDomain` (for example, `desk.example.com`) in `app-config.ts`. The name identifies the deployment and supplies defaults for authentication and email. The sample pages use it for display, but your pages can replace that text or omit it. The lower-case, hyphenated name must match the repository slug, start with a letter, fit in 40 characters and avoid a trailing `-pr-<number>`. Choose an unused hostname without a scheme or path in an active zone visible to the deployment token. Production uses the most specific matching zone and provisions `auth@mail.<appDomain>`.
-3. Set any declared app-specific Actions values before the first push. Commit the configuration and push with a login allowed to write workflows. For an existing repository, verify `origin` and the default branch first.
+#### Provider permissions
+
+- **GitHub** — Scope a fine-grained token with repository Administration write to the app repository. This permission grants broader control than the preferences applied here. The preferences job runs without a checkout or build and preserves default workflow token permissions. If an organization policy blocks Actions from creating and approving pull requests, deployment stops before provisioning. [Organization Actions policy](https://docs.github.com/en/organizations/managing-organization-settings/disabling-or-limiting-github-actions-for-your-organization) · [Workflow permissions API](https://docs.github.com/en/rest/actions/permissions#set-default-workflow-permissions-for-a-repository)
+- **Cloudflare** — Grant the provisioning token access to Workers, state, zone reads, DNS, Email Sending setup and Access in the intended account and zones. Configure the account's workers.dev namespace and the Cloudflare or one-time PIN identity provider for previews. Issue a separate token with Email Sending Write for production delivery. Only this delivery token supplies the app's Convex `CLOUDFLARE_API_TOKEN` binding.
+- **Convex** — Use a team token for the intended team. Production creates the project and previews use that same project.
+
+When upgrading, set the new Actions names before switching workflows, including any preview allowlist and optional variables. There is no fallback to previous names. Leave SDK and app runtime bindings unchanged.
+
+#### Configure the app and push
+
+1. For deployment, set `appName` (for example, `Harbor & Pine`) and `appDomain` (for example, `desk.example.com`) in `app-config.ts`. The name identifies the deployment and supplies defaults for authentication and email. The sample pages use it for display, but your pages can replace that text or omit it. The lower-case, hyphenated name must match the repository slug, start with a letter, fit in 40 characters and avoid a trailing `-pr-<number>`. Choose an unused hostname without a scheme or path in an active zone visible to the deployment token. Production uses the most specific matching zone and provisions `auth@mail.<appDomain>`.
+2. Set any declared app-specific Actions values before the first push. Commit the configuration and push with a login allowed to write workflows. For an existing repository, verify `origin` and the default branch first.
 
    ```sh
    git add app-config.ts
@@ -59,13 +68,17 @@ Each eligible checked push validates inputs, reconciles repository preferences, 
 
 After provisioning, keep the normalized app slug and production hostname stable. Changing either requires moving the existing resources and their deployment state. Close active previews before clearing `appDomain` to switch back to checks only.
 
-Patchworks creates the app’s pinned update workflow. Use `PATCHWORKS_TOKEN` for private template access, workflow changes, and ordinary PR-triggered CI. The `GITHUB_TOKEN` fallback cannot publish workflow changes and can require approval to run PR checks. A PAT-created update PR can qualify for an ordinary private preview when its writer meets the checks. Review Patchworks changes before merging. A push made by `GITHUB_TOKEN` does not trigger production deployment. [Patchworks release action](https://github.com/ludicroushq/patchworks/blob/v0.1.5/action.yml) · [GitHub Actions workflow triggers](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
+#### Update from the template
+
+Patchworks creates a pinned update workflow. For ordinary updates from a public template, leave `PATCHWORKS_TOKEN` unset. The workflow uses GitHub's built-in `GITHUB_TOKEN` once Actions can create pull requests. A writer must approve the resulting PR checks. Bot-authored PRs skip previews, and pushes made with `GITHUB_TOKEN` do not trigger production deployment. [GitHub Actions workflow triggers](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
+
+For a private template in another repository or updates that change `.github/workflows`, set the optional Actions secret `PATCHWORKS_TOKEN` to a separate fine-grained personal access token or GitHub App token. Grant Contents and Pull requests write on the app, plus Contents read on the private template or Workflows write on the app as needed. A custom token also allows PR checks to run without the approval prompt. A PR opened with a writer's personal token can qualify for a private preview. Keep the administration token separate and review updates before merging. [Patchworks v0.1.5 action](https://github.com/ludicroushq/patchworks/blob/v0.1.5/action.yml)
 
 For manual updates run `bunx patchworks@0.1.5 update --report /tmp/affect-patchworks.json` in a clean app checkout. Review one template commit at a time. A conflicts report can accompany a successful exit, so review the report and reject files before committing. The released CLI and action use Git’s low-level commit command without explicitly requesting a signature. Repositories that require every commit signed need a signed update through the local review path if the generated update is unsigned.
 
 #### Add or rotate a server secret
 
-A new app needs no app secrets. Import `Schema` from `effect` in `app-env.ts`, add one entry inside `appEnv`, and commit that file. Choose only the consumers and stages you need.
+A new app needs no custom secrets. Import `Schema` from `effect` in `app-env.ts`, add one entry inside `appEnv`, and commit that file. Choose only the consumers and stages you need.
 
 ```ts
 APP_SERVICE_KEY: {
