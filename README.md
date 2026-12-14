@@ -48,7 +48,7 @@ and [deploy --preview-run](https://docs.convex.dev/production/multiple-deploymen
 
 ### Deploy a private app with GitHub Actions
 
-Use a private, non-fork repository with `main` as its default branch. A checked push to the current tip of `main` deploys production when `appDomain` is set. Eligible same-repository pull requests to `main` get previews after production has provisioned the shared state store and Convex project. Leave `appDomain` empty for checks only.
+Use a private, non-fork repository with `main` as its default branch. Leave `appDomain` empty for checks only.
 
 **Trust the writers first.** Anyone who can change workflows can reference the Actions secrets available to that repository. Keep secret access for forks disabled. The shipped preview job selects only preview app secrets and excludes production email and GitHub administration credentials. Both stages use the same provider tokens, which can reach production resources in the selected Cloudflare account and Convex team. The state store also holds sensitive runtime settings. Stage selection does not isolate provider permissions. [GitHub Actions secure use](https://docs.github.com/en/actions/reference/security/secure-use)
 
@@ -62,7 +62,10 @@ gh repo create OWNER/harbor-pine --private --source=. --remote=origin
 
 #### Configure repository Actions
 
-Before the first deployment, open **Settings → Secrets and variables → Actions** in the app repository. Add these repository secrets and one variable. Personal repositories work too.
+Before the first push, set up the inputs in the table.
+
+- **One app.** Add the four secrets and one variable under **Settings → Secrets and variables → Actions** in the app repository. This also works in personal repositories.
+- **Another app in a configured organization.** After creating the private repo, confirm that the organization's Actions access policy includes it and the shared tokens cover the new repo and its chosen zone. Skip any entries already available from the organization and add missing entries in the repository. Each app keeps its own custom values in the repository. Private repositories on GitHub Free use repository settings. [GitHub Actions secrets and scope](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)
 
 | Type     | Name                                    | Used for                                                    |
 | -------- | --------------------------------------- | ----------------------------------------------------------- |
@@ -76,7 +79,7 @@ For private previews, the default Access policy admits Cloudflare account member
 
 Optional app variables are `EMAIL_FROM_NAME` and a PostHog pair per stage. Set `PRODUCTION_POSTHOG_HOST` and `PRODUCTION_POSTHOG_KEY` for production or `PREVIEW_POSTHOG_HOST` and `PREVIEW_POSTHOG_KEY` for previews. Use an HTTPS origin and a public project key.
 
-**Optional organization reuse.** If several trusted repositories use the same accounts, you can share any of the table entries, including `APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN`, or the preview email list through GitHub organization Actions settings. Restrict access to trusted repositories. New apps inherit these values when both the organization Actions access policy and each token’s scope include them. Use selected access when only some private repositories are trusted. Keep app-specific values in the repository. Private repositories on GitHub Free need repository settings. [GitHub Actions secrets and scope](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets)
+For reusable defaults, share only with trusted repositories. Any of the five entries, including the delivery token, can be shared when its scope covers each app. The preview email list can also be shared. Use selected access when only some private repositories are trusted.
 
 #### Provider permissions
 
@@ -89,7 +92,7 @@ Set the current Actions names before switching from an earlier Alchemy workflow.
 #### Configure the app and push
 
 1. For deployment, set `appName` (for example, `Harbor & Pine`) and `appDomain` (for example, `desk.example.com`) in `app-config.ts`. Use any display name for `appName`. It supplies defaults for authentication and email and does not identify hosted resources. Choose an unused hostname without a scheme or path in an active Cloudflare zone.
-2. Set any declared app-specific Actions values before the first push. Commit the configuration and push with a login allowed to write workflows. For an existing repository, verify `origin` and the default branch first.
+2. Set any declared app-specific Actions values in the new repository before pushing. The stock app needs none. Commit the configuration and push with a login allowed to write workflows. For an existing repository, verify `origin` and the default branch first.
 
    ```sh
    git add app-config.ts
@@ -97,7 +100,7 @@ Set the current Actions names before switching from an earlier Alchemy workflow.
    git push -u origin main
    ```
 
-Each eligible checked push validates inputs, reconciles repository preferences, then runs native Alchemy. All three jobs confirm the checked commit is still `main`. The workflow enables squash-only merges, disables Issues, Projects and Wiki, and allows Actions to create and approve pull requests. Only production can bootstrap or upgrade the shared state store. Roll out Alchemy versions that change its store protocol across apps sharing that store before relying on older workflows to deploy or close previews.
+Each eligible checked push to `main` validates inputs, reconciles repository preferences, and runs native Alchemy. The first provisions production. Later pushes reconcile it. Eligible same-repository pull requests deploy previews once production has provisioned the state store and Convex project. All three production jobs confirm the checked commit is still `main`. The workflow enables squash-only merges, disables Issues, Projects and Wiki, and allows Actions to create and approve pull requests. Only production can bootstrap or upgrade the shared state store. Roll out Alchemy versions that change its store protocol across apps sharing that store before relying on older workflows to deploy or close previews.
 
 **Names and URLs.** The Worker and Convex project use the repository slug plus a short, lossless encoding of its GitHub repository ID. For example, repository ID 612 gives `harbor-pine-rh0` and PR 12 gets `harbor-pine-rh0-pr-12.<account>.workers.dev`. Affect converts GitHub names such as `Shop_Web` to `shop-web` and shortens only the readable prefix for long names. Two repositories with the same slug get different names, even on shared provider accounts. The production site still uses `appDomain`. Use a distinct production hostname for each app.
 
@@ -176,7 +179,7 @@ Keep these values in server-only code. When upgrading from the numbered mapping,
 
 #### Share and retire a preview
 
-The checked PR head, author and actor must still qualify. The workflow requires human writers in the same repository. It creates a PR Worker and named Convex preview deployment in the production-owned project. App email and OTP delivery are disabled. Cloudflare Access protects the Worker by default.
+The checked PR head, author and actor must still qualify. The workflow requires human writers in the same repository. After the checks pass, open the PR's successful `check` workflow run and look for `siteUrl` at the end of the **deploy-preview → Deploy preview** log. The workflow creates a PR Worker and named Convex preview deployment in the production-owned project. App email and OTP delivery are disabled. Cloudflare Access protects the Worker by default.
 
 To share PR 12 publicly, set its repository variable and run a fresh eligible preview deployment.
 
@@ -188,7 +191,9 @@ To restore Access, set it to `false` and successfully redeploy that PR. Remove a
 
 Closing or merging an eligible PR runs native `alchemy destroy` from trusted `main`. It shares the preview's queue and checks that the same PR head is still closed before contacting providers. Alchemy deletes the Worker before its Access app and Convex preview. Reopening during cleanup can race the close. Closing can permanently remove preview data.
 
-After a temporary API error or a corrected build failure, rerun the failed job for the same stage. Affect uses the installed providers for reconciliation and cleanup. The pinned Access provider may leave an Access app behind after a rejected delete, and an unchanged deploy may leave a policy edited in the dashboard as-is. Verify the policy when changing preview visibility. If a failed job or leftover resource needs investigation, give an agent the run and its exact stage. In `affect-org-state`, inspect `affect-repo-<Cloudflare account ID>-<Convex team ID>-<GitHub repository ID>/<stage>`. Earlier stacks in the same store start with `affect-org-`. Compare the recorded IDs with the Worker, Access app, Email Sending subdomain or Convex deployment before approving repair. In particular, check for a missing sender ID or a changed Convex production default before rerunning a stack with manual provider changes. Keep state values out of logs.
+For a temporary failure with unchanged inputs, rerun the failed job for the same stage. A code fix needs a new checked push. After rotating a secret, trigger a fresh run by pushing to `main` for production or updating the PR branch for a preview. The run picks up the values available when it is queued. [GitHub workflow reruns](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs) · [When GitHub reads secrets](https://docs.github.com/en/actions/reference/security/secrets#when-github-actions-reads-secrets)
+
+Affect uses the installed providers for reconciliation and cleanup. The pinned Access provider may leave an Access app behind after a rejected delete, and an unchanged deploy may leave a policy edited in the dashboard as-is. Verify the policy when changing preview visibility. If a failed job or leftover resource needs investigation, give an agent the run and its exact stage. In `affect-org-state`, inspect `affect-repo-<Cloudflare account ID>-<Convex team ID>-<GitHub repository ID>/<stage>`. Earlier stacks in the same store start with `affect-org-`. Compare the recorded IDs with the Worker, Access app, Email Sending subdomain or Convex deployment before approving repair. In particular, check for a missing sender ID or a changed Convex production default before rerunning a stack with manual provider changes. Keep state values out of logs.
 
 A disabled workflow or a missed close event leaves no run to retry. Inspect that stage before clearing `appDomain` or retiring the app. There is no automatic backfill.
 

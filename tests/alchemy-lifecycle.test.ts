@@ -436,7 +436,10 @@ describe('Alchemy native lifecycle', () => {
       CLOUDFLARE_EMAIL_TOKEN: 'fixture-old',
     })
 
-    expect(first.status).toBe(0)
+    expect([first.status, first.output]).toStrictEqual([
+      0,
+      expect.stringContaining(`siteUrl: 'https://${domain}'`),
+    ])
     const preview = Schema.decodeUnknownSync(Schema.JsonObject)(test.data()['pr-12'])
     expect(Array.sort(Record.keys(preview), String.Order)).toStrictEqual([
       'AuthSecret',
@@ -678,13 +681,19 @@ describe('Alchemy native lifecycle', () => {
     ['close', '/repos/test/affect/pulls/12', 403, 'api.github.com', 'Check the configured token'],
     ['close', '/repos/test/affect/pulls/12', 503, 'api.github.com', 'Rerun the same job'],
     ['preview', '/workers/subdomain', 429, 'api.cloudflare.com', 'Rerun the same job'],
+    ['preview', '/workers/subdomain', 403, 'api.cloudflare.com', 'Check the configured token'],
+    ['preview', '/workers/subdomain', 404, 'api.cloudflare.com', 'Check the workers.dev subdomain'],
     ['preview', '/v1/token_details', 401, 'api.convex.dev', 'Check the configured token'],
   ] as const)(
     'reports a failed %s identity read on %s (HTTP %i) before changes',
     (mode, failedRead, failedStatus, service, guidance) => {
       const result = fixture({ failedRead, failedStatus }).run(mode)
 
-      expect([result.status, result.changes]).toStrictEqual([1, []])
+      expect([
+        result.status,
+        result.changes,
+        String.includes('Check the workers.dev subdomain')(result.output),
+      ]).toStrictEqual([1, [], failedStatus === 404])
       expect(result.requests.at(-1)).toBe(`GET ${failedRead}`)
       expect(result.output).toContain(`${service} (HTTP ${failedStatus})`)
       expect(result.output).toContain(guidance)

@@ -1,10 +1,10 @@
-import { Effect, Schema, String } from 'effect'
+import { Effect, Option, Schema, String } from 'effect'
 import { describe, expect, it, vi } from 'vitest'
 import {
   actionsTarget,
   checkedRequest,
   findActiveZoneId,
-  previewHostname,
+  workersSubdomain,
 } from '../scripts/alchemy-target'
 
 const prodAccount = String.repeat(32)('1')
@@ -265,11 +265,12 @@ describe(findActiveZoneId, () => {
     `zones?name=${name}&status=active&account.id=${prodAccount}&match=all`
 
   const response = (result: ReturnType<typeof zone>[], totalCount = result.length) => ({
-    status: 200,
-    body: { success: true, result, result_info: { total_count: totalCount } },
+    success: true,
+    result,
+    result_info: { total_count: totalCount },
   })
 
-  type ReadZones = (path: string) => Effect.Effect<{ status: number; body: unknown }>
+  type ReadZones = (path: string) => Effect.Effect<unknown>
 
   it('resolves two apps on different active zones using the same Cloudflare account', async () => {
     const zones = new Map([
@@ -311,8 +312,8 @@ describe(findActiveZoneId, () => {
     response([zone('example.test')]),
     response([zone(domain, zoneId, prodAccount, 'pending')]),
     response([zone(domain)], 2),
-    { status: 403, body: {} },
-  ])('stops on invalid, unauthorized or ambiguous zone responses', async (observed) => {
+    { success: false },
+  ])('stops on invalid or ambiguous zone data', async (observed) => {
     const readCloudflare = vi.fn<ReadZones>(() => Effect.succeed(observed))
 
     await expect(
@@ -336,27 +337,17 @@ describe(findActiveZoneId, () => {
   })
 })
 
-describe(previewHostname, () => {
-  const worker = `${project}-${stage}`
+describe(workersSubdomain, () => {
+  const readWorkersSubdomain = Schema.decodeUnknownOption(workersSubdomain)
 
-  it('uses the confirmed namespace for the preview hostname', () => {
-    expect(
-      previewHostname({
-        worker,
-        response: {
-          status: 200,
-          body: { success: true, result: { subdomain: 'preview-account' } },
-        },
-      }),
-    ).toBe(`${worker}.preview-account.workers.dev`)
+  it('accepts the confirmed namespace', () => {
+    const response = { success: true, result: { subdomain: 'preview-account' } }
+    expect(readWorkersSubdomain(response)).toStrictEqual(Option.some(response))
   })
 
   it.each(['', 'foreign.workers.dev'])('refuses invalid provider subdomain %s', (subdomain) => {
-    expect(() =>
-      previewHostname({
-        worker,
-        response: { status: 200, body: { success: true, result: { subdomain } } },
-      }),
-    ).toThrow('workers.dev namespace')
+    expect(readWorkersSubdomain({ success: true, result: { subdomain } })).toStrictEqual(
+      Option.none(),
+    )
   })
 })

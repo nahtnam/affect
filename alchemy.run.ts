@@ -29,7 +29,8 @@ import {
   actionsTarget,
   checkedRequest,
   findActiveZoneId,
-  previewHostname,
+  workersDevSetup,
+  workersSubdomain,
 } from './scripts/alchemy-target'
 
 const target = actionsTarget({ env, domain: appDomain })
@@ -107,7 +108,7 @@ if (import.meta.main) {
 
 const readApi = (origin: string, accessToken: string) =>
   Effect.fnUntraced(
-    function* read(path: string) {
+    function* read(path: string, targetHint?: string) {
       const client = yield* HttpClient.HttpClient
 
       const response = yield* client.execute(
@@ -131,10 +132,12 @@ const readApi = (origin: string, accessToken: string) =>
           )
         }
 
-        return yield* Effect.die(new Error(failure))
+        return yield* Effect.die(
+          new Error(targetHint === undefined ? failure : `${failure} ${targetHint}`),
+        )
       }
 
-      return { status, body: yield* response.json }
+      return yield* response.json
     },
     Effect.timeout('10 seconds'),
     Effect.catch(() =>
@@ -198,7 +201,7 @@ const { stackName, legacyStack, domain, hostname } = await Effect.runPromise(
     if (request.close && github !== undefined) {
       const live = yield* readApi('https://api.github.com', github)(request.path)
 
-      if (!request.current(live.body)) {
+      if (!request.current(live)) {
         throw new Error('The pull request no longer matches this closure.')
       }
     }
@@ -210,7 +213,7 @@ const { stackName, legacyStack, domain, hostname } = await Effect.runPromise(
         type: Schema.Literal('teamToken'),
         teamId: Schema.Int.check(Schema.isGreaterThan(0)),
       }),
-    )(team.body)
+    )(team)
 
     if (Option.isNone(identity)) {
       throw new Error('Convex did not confirm a team for the deployment token.')
@@ -233,10 +236,17 @@ const { stackName, legacyStack, domain, hostname } = await Effect.runPromise(
     const originHost = request.close
       ? undefined
       : (customDomain?.name ??
-        previewHostname({
-          worker: target.worker,
-          response: yield* readCloudflare(`accounts/${target.accountId}/workers/subdomain`),
-        }))
+        (yield* readCloudflare(
+          `accounts/${target.accountId}/workers/subdomain`,
+          workersDevSetup,
+        ).pipe(
+          Effect.map((body) => {
+            const namespace = Schema.decodeUnknownOption(workersSubdomain)(body)
+            const { result } = Option.getOrThrowWith(namespace, () => new Error(workersDevSetup))
+
+            return `${target.worker}.${result.subdomain}.workers.dev`
+          }),
+        )))
 
     return {
       stackName: `affect-repo-${stackIdentity}`,

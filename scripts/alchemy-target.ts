@@ -32,8 +32,6 @@ const repositoryTarget = Schema.Struct({
   stage: actionStage,
 })
 
-type CloudflareResponse = { status: number; body: unknown }
-
 const activeZones = Schema.Struct({
   success: Schema.Literal(true),
   result: Schema.Array(
@@ -54,20 +52,20 @@ export const findActiveZoneId = Effect.fnUntraced(function* resolveActiveZone<E,
 }: {
   domain: string
   accountId: string
-  readCloudflare: (path: string) => Effect.Effect<CloudflareResponse, E, R>
+  readCloudflare: (path: string) => Effect.Effect<unknown, E, R>
 }) {
   const labels = String.split(domain, '.')
 
   for (const index of labels.slice(0, -1).keys()) {
     const name = Array.join(labels.slice(index), '.')
 
-    const { status, body } = yield* readCloudflare(
+    const body = yield* readCloudflare(
       `zones?name=${name}&status=active&account.id=${accountId}&match=all`,
     )
 
     const zones = Schema.decodeUnknownOption(activeZones)(body)
 
-    if (status !== 200 || Option.isNone(zones)) {
+    if (Option.isNone(zones)) {
       return yield* Effect.die(new Error('Cloudflare could not verify the active DNS zone.'))
     }
 
@@ -101,28 +99,15 @@ export const findActiveZoneId = Effect.fnUntraced(function* resolveActiveZone<E,
   )
 })
 
-const workersSubdomain = Schema.Struct({
+export const workersSubdomain = Schema.Struct({
   success: Schema.Literal(true),
   result: Schema.Struct({
     subdomain: Schema.String.check(Schema.isPattern(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u)),
   }),
 })
 
-export const previewHostname = ({
-  worker,
-  response: { status, body },
-}: {
-  worker: string
-  response: CloudflareResponse
-}) => {
-  const observed = Schema.decodeUnknownOption(workersSubdomain)(body)
-
-  if (status !== 200 || Option.isNone(observed)) {
-    throw new Error('Cloudflare did not confirm an active workers.dev namespace for the account.')
-  }
-
-  return `${worker}.${observed.value.result.subdomain}.workers.dev`
-}
+export const workersDevSetup =
+  'Check the workers.dev subdomain under Workers & Pages in the selected Cloudflare account.'
 
 const previewAccess = (input: string | undefined) => {
   if (input === undefined || input === '') {
