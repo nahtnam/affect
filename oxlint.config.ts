@@ -39,6 +39,13 @@ export default defineConfig({
   },
   overrides: [
     {
+      // The deployment fixtures exercise native commands and parse workflow YAML with Bun.
+      files: ['tests/alchemy-lifecycle.test.ts', 'tests/alchemy-workflow.test.ts'],
+      rules: {
+        'effecttsgo/node-builtin-import': 'off',
+      },
+    },
+    {
       // The local launcher filters the process environment and polls its child sequentially.
       files: ['scripts/local.ts'],
       rules: {

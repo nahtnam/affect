@@ -4,8 +4,10 @@ import settings from './envDefinition'
 
 export { publicEnv } from './envDefinition'
 
-// Only a verified preview deployment may receive the inbox credential via Affect CLI.
+// Restrict preview settings to verified preview deployments in Affect CLI.
 const {
+  PREVIEW_EMAIL_ALLOWED_RECIPIENTS: _previewAllowedRecipients,
+  PREVIEW_EMAIL_DELIVERY_DISABLED: _previewDeliveryDisabled,
   PREVIEW_INBOX_SECRET: _previewSecret,
   PREVIEW_INBOX_CLOUD_URL: _previewUrl,
   ...standardSettings

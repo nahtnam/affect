@@ -3,17 +3,32 @@ name: check
 on:
   push:
   pull_request:
+  pull_request_target:
+    branches: [main]
+    types: [closed]
 
 permissions:
   contents: read
 
+# Provisioning runs share a queue with other writes to the same stage.
+concurrency:
+  group: ${{ github.event.repository.private && !github.event.repository.fork && (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'affect-production' || github.event.pull_request.number && format('affect-preview-{0}', github.event.pull_request.number)) || format('affect-check-{0}', github.run_id) }}
+  queue: max
+
 jobs:
   check:
+    if: github.event_name != 'pull_request_target'
     runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.app.outputs.configured }}
     env:
       MISE_NO_ENV: '1'
     steps:
-      - uses: actions/checkout@v4
+      - &checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: jdx/mise-action@9149ea85001c7435d5a66bb127d6a1b6227cb0a5
         with:
           version: 2026.11.1
@@ -21,3 +36,256 @@ jobs:
       - run: mise install
       - run: bun install --frozen-lockfile
       - run: bun run check
+
+      - name: Read deployment configuration
+        id: app
+        run: |
+          bun --no-env-file -e 'import { appDomain } from "./app-config.ts"; console.log("configured=" + (appDomain !== ""))' >> "$GITHUB_OUTPUT"
+
+  production-inputs:
+    needs: check
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted &&
+      github.event.repository.private && !github.event.repository.fork &&
+      github.event.repository.default_branch == 'main' && needs.check.outputs.configured == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      current: ${{ steps.target.outputs.current }}
+    steps:
+      - &confirm-main
+        name: Confirm checked commit is still main
+        id: target
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" | jq -er '.object.sha')
+          if [[ "$current" == "$GITHUB_SHA" ]]; then
+            echo 'current=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Skipping deployment because main advanced during checks or while queued.'
+          fi
+      - *checkout
+      - &setup-bun
+        uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
+        with:
+          bun-version: '1.4.4'
+          no-cache: true
+      - &setup-node
+        if: steps.target.outputs.current == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.2'
+      - &install
+        if: steps.target.outputs.current == 'true'
+        run: bun install --frozen-lockfile --ignore-scripts --no-env-file
+      - name: Validate production inputs
+        if: steps.target.outputs.current == 'true'
+        env: &production-inputs
+          BUN_OPTIONS: --no-env-file
+          ALCHEMY_TELEMETRY_DISABLED: '1'
+          ALCHEMY_STAGE: prod
+          ALCHEMY_CLOUDFLARE_ACCOUNT_ID: ${{ vars.ALCHEMY_CLOUDFLARE_ACCOUNT_ID }}
+          ALCHEMY_CLOUDFLARE_API_TOKEN: ${{ secrets.ALCHEMY_CLOUDFLARE_API_TOKEN }}
+          ALCHEMY_CONVEX_ACCESS_TOKEN: ${{ secrets.ALCHEMY_CONVEX_ACCESS_TOKEN }}
+          APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN: ${{ secrets.APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN }}
+          EMAIL_FROM_NAME: ${{ vars.EMAIL_FROM_NAME }}
+          POSTHOG_HOST: ${{ vars.PRODUCTION_POSTHOG_HOST }}
+          POSTHOG_KEY: ${{ vars.PRODUCTION_POSTHOG_KEY }}
+          AFFECT_HAS_LEGACY_APP_SECRETS: ${{ secrets.AFFECT_PRODUCTION_APP_SECRETS != '' }}
+          # Map each production app secret declared in app-env.ts here.
+          # APP_SERVICE_KEY: ${{ secrets.APP_PRODUCTION_SERVICE_KEY }}
+        run: bun --no-env-file alchemy.run.ts deploy --no-input --yes --env-file /dev/null --stage "$ALCHEMY_STAGE"
+
+  repository:
+    needs: production-inputs
+    if: needs.production-inputs.outputs.current == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      configured: ${{ steps.repository.outputs.configured }}
+    steps:
+      - *confirm-main
+      - name: Reconcile repository preferences
+        id: repository
+        if: steps.target.outputs.current == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.ALCHEMY_GITHUB_ADMIN_TOKEN }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo 'Configure ALCHEMY_GITHUB_ADMIN_TOKEN for this repository.' >&2
+            exit 1
+          fi
+          repo="repos/$GITHUB_REPOSITORY"
+          repository=$(gh api "$repo" | jq -ec 'select(
+            .full_name == $ENV.GITHUB_REPOSITORY and (.id | tostring) == $ENV.GITHUB_REPOSITORY_ID and
+            .visibility == "private" and .private == true and .fork == false and
+            .archived == false and .disabled == false and .default_branch == "main"
+          )')
+          workflow_permissions="$repo/actions/permissions/workflow"
+          permissions=$(gh api "$workflow_permissions")
+          baseline=$(jq -er '.default_workflow_permissions | select(. == "read" or . == "write")' <<< "$permissions")
+          case $(jq -er '.can_approve_pull_request_reviews | booleans | tostring' <<< "$permissions") in
+            true) ;;
+            false)
+              if ! gh api --method PUT "$workflow_permissions" \
+                -f "default_workflow_permissions=$baseline" -F can_approve_pull_request_reviews=true; then
+                echo 'Check repository Administration write access and the organization Actions pull request policy.' >&2
+                exit 1
+              fi
+              gh api "$workflow_permissions" | jq -e --arg baseline "$baseline" '
+                .can_approve_pull_request_reviews == true and .default_workflow_permissions == $baseline
+              ' > /dev/null
+              ;;
+            *) exit 1 ;;
+          esac
+
+          preferences='{"has_issues":false,"has_wiki":false,"has_projects":false,"allow_merge_commit":false,"allow_rebase_merge":false,"allow_squash_merge":true}'
+          if ! jq -e --argjson wanted "$preferences" 'contains($wanted)' <<< "$repository" > /dev/null; then
+            gh api --method PATCH "$repo" --input - <<< "$preferences" |
+              jq -e --argjson wanted "$preferences" '
+                (.id | tostring) == $ENV.GITHUB_REPOSITORY_ID and contains($wanted)
+              ' > /dev/null
+          fi
+          echo 'configured=true' >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: repository
+    if: needs.repository.outputs.configured == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - *confirm-main
+      - *checkout
+      - *setup-bun
+      - *setup-node
+      - *install
+      - name: Deploy production
+        if: steps.target.outputs.current == 'true'
+        env: *production-inputs
+        run: bunx --no-install alchemy deploy --no-input --yes --env-file /dev/null --stage "$ALCHEMY_STAGE"
+
+  deploy-preview:
+    needs: check
+    if: >-
+      github.event_name == 'pull_request' && github.base_ref == 'main' &&
+      github.event.repository.private && !github.event.repository.fork &&
+      github.event.repository.default_branch == 'main' &&
+      github.event.pull_request.base.repo.id == github.event.repository.id &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User' &&
+      !endsWith(github.event.pull_request.user.login, '[bot]') && !endsWith(github.actor, '[bot]') &&
+      !endsWith(github.triggering_actor, '[bot]') &&
+      needs.check.outputs.configured == 'true'
+    permissions: &preview-permissions
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - name: Confirm checked commit still matches the pull request
+        id: target
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_REQUEST: ${{ github.event.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.sha }}
+        run: |
+          login_pattern='^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$'
+          if [[ ! "$PULL_REQUEST" =~ ^[1-9][0-9]{0,8}$ || "$GITHUB_REF" != "refs/pull/$PULL_REQUEST/merge" ||
+            ! "$HEAD_SHA" =~ ^[a-f0-9]{40}$ || ! "$MERGE_SHA" =~ ^[a-f0-9]{40}$ ||
+            ! "$PR_AUTHOR" =~ $login_pattern || ! "$GITHUB_ACTOR" =~ $login_pattern ]]; then
+            echo 'Unexpected GitHub pull request identity or checked commit.' >&2
+            exit 1
+          fi
+          repo="repos/$GITHUB_REPOSITORY"
+          pull=$(gh api "$repo/pulls/$PULL_REQUEST")
+          # A base push can regenerate the merge ref while the checked PR head stays current.
+          if ! jq -e --argjson number "$PULL_REQUEST" --arg repo "$GITHUB_REPOSITORY_ID" \
+            --arg head "$HEAD_SHA" --arg author "$PR_AUTHOR" '
+            .number == $number and .state == "open" and .base.ref == "main" and
+            (.base.repo.id | tostring) == $repo and (.head.repo.id | tostring) == $repo and
+            .base.repo.private == true and .base.repo.fork == false and .base.repo.default_branch == "main" and
+            .head.sha == $head and .user.type == "User" and
+            (.user.login | ascii_downcase) == ($author | ascii_downcase)
+          ' <<< "$pull" > /dev/null; then
+            echo 'Skipping preview because the checked pull request is no longer current or eligible.'
+            exit 0
+          fi
+
+          writers=("$PR_AUTHOR")
+          if [[ "$GITHUB_ACTOR" != "$PR_AUTHOR" ]]; then
+            writers+=("$GITHUB_ACTOR")
+          fi
+          for login in "${writers[@]}"; do
+            collaborator=$(gh api "$repo/collaborators/$login/permission")
+            if ! jq -e --arg login "$login" '
+              .user.type == "User" and (.user.login | ascii_downcase) == ($login | ascii_downcase) and
+              (.permission == "write" or .permission == "admin")
+            ' <<< "$collaborator" > /dev/null; then
+              echo 'Skipping preview because the author or actor lacks repository write access.'
+              exit 0
+            fi
+          done
+          echo 'current=true' >> "$GITHUB_OUTPUT"
+      - *checkout
+      - *setup-bun
+      - *setup-node
+      - *install
+      - name: Deploy preview
+        if: steps.target.outputs.current == 'true'
+        env:
+          BUN_OPTIONS: --no-env-file
+          ALCHEMY_TELEMETRY_DISABLED: '1'
+          ALCHEMY_STAGE: pr-${{ github.event.number }}
+          ALCHEMY_CLOUDFLARE_ACCOUNT_ID: ${{ vars.ALCHEMY_CLOUDFLARE_ACCOUNT_ID }}
+          ALCHEMY_CLOUDFLARE_API_TOKEN: ${{ secrets.ALCHEMY_CLOUDFLARE_API_TOKEN }}
+          ALCHEMY_CONVEX_ACCESS_TOKEN: ${{ secrets.ALCHEMY_CONVEX_ACCESS_TOKEN }}
+          EMAIL_FROM_NAME: ${{ vars.EMAIL_FROM_NAME }}
+          ALCHEMY_ACCESS_EMAILS: ${{ secrets.ALCHEMY_ACCESS_EMAILS }}
+          PUBLIC_PREVIEW: ${{ vars[format('PUBLIC_PREVIEW_PR_{0}', github.event.number)] }}
+          POSTHOG_HOST: ${{ vars.PREVIEW_POSTHOG_HOST }}
+          POSTHOG_KEY: ${{ vars.PREVIEW_POSTHOG_KEY }}
+          AFFECT_HAS_LEGACY_APP_SECRETS: ${{ secrets.AFFECT_PREVIEW_APP_SECRETS != '' }}
+          # Map each preview app secret declared in app-env.ts here.
+          # APP_SERVICE_KEY: ${{ secrets.APP_PREVIEW_SERVICE_KEY }}
+        run: bunx --no-install alchemy deploy --no-input --yes --env-file /dev/null --stage "$ALCHEMY_STAGE"
+
+  destroy-preview:
+    if: >-
+      github.event_name == 'pull_request_target' && github.event.action == 'closed' &&
+      github.ref == 'refs/heads/main' && github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.state == 'closed' && github.event.number == github.event.pull_request.number &&
+      github.event.repository.private && !github.event.repository.fork &&
+      github.event.repository.default_branch == 'main' &&
+      github.event.pull_request.base.repo.id == github.event.repository.id &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      github.event.pull_request.user.type == 'User' &&
+      !endsWith(github.event.pull_request.user.login, '[bot]')
+    permissions: *preview-permissions
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - *checkout
+      - *setup-bun
+      - name: Read trusted preview configuration
+        id: target
+        run: |
+          bun --no-env-file -e 'import { appDomain } from "./app-config.ts"; console.log("current=" + (appDomain !== ""))' >> "$GITHUB_OUTPUT"
+      - *setup-node
+      - *install
+      - name: Destroy closed preview
+        if: steps.target.outputs.current == 'true'
+        env:
+          BUN_OPTIONS: --no-env-file
+          ALCHEMY_TELEMETRY_DISABLED: '1'
+          ALCHEMY_STAGE: pr-${{ github.event.number }}
+          GH_TOKEN: ${{ github.token }}
+          ALCHEMY_CLOUDFLARE_ACCOUNT_ID: ${{ vars.ALCHEMY_CLOUDFLARE_ACCOUNT_ID }}
+          ALCHEMY_CLOUDFLARE_API_TOKEN: ${{ secrets.ALCHEMY_CLOUDFLARE_API_TOKEN }}
+          ALCHEMY_CONVEX_ACCESS_TOKEN: ${{ secrets.ALCHEMY_CONVEX_ACCESS_TOKEN }}
+        run: bunx --no-install alchemy destroy --no-input --yes --env-file /dev/null --stage "$ALCHEMY_STAGE"

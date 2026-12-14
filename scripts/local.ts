@@ -17,9 +17,15 @@ const state = path.resolve(setup, 'anonymous')
 const home = path.resolve(setup, 'home')
 const cli = path.resolve(root, 'node_modules/convex/bin/main.js')
 const runtime = path.resolve(state, 'runtime.json')
+const deployment = path.join(state, '.convex/local/default')
+const localDotenv = path.join(state, '.env.local')
+const selectionFile = path.join(state, 'deployment.env')
+const selection = ['--env-file', selectionFile]
 const cache = path.join(home, '.cache/convex')
 const versionFile = path.join(cache, 'backend-version')
 const [action, argument] = process.argv.slice(2)
+
+fs.mkdirSync(setup, { recursive: true })
 
 if (
   !fs.lstatSync(setup).isDirectory() ||
@@ -60,7 +66,7 @@ const json = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown))
 const options = { cwd: state, env, encoding: 'utf-8' as const }
 
 const run = (args: string[], input?: string) => {
-  const result = spawnSync(process.execPath, [cli, ...args], {
+  const result = spawnSync(process.execPath, [cli, ...args, ...selection], {
     ...options,
     input,
     stdio: ['pipe', 'pipe', 'inherit'],
@@ -87,8 +93,9 @@ const localGroups = (pid?: number) => {
   const snapshot = spawnSync('ps', ['-axww', '-o', 'pid=,pgid=,command='], { encoding: 'utf-8' })
   assert.equal(snapshot.status, 0, 'Could not inspect local processes.')
   const groups = new Set<number>()
-  const database = path.join(state, '.convex/local/default/convex_local_backend.sqlite3')
+  const database = path.join(deployment, 'convex_local_backend.sqlite3')
   const log = path.join(state, 'dev.log')
+  const vite = path.join(root, 'node_modules/vite/bin/vite.js')
 
   for (const line of Str.split(snapshot.stdout, '\n')) {
     const { member, group, command } =
@@ -118,7 +125,7 @@ const localGroups = (pid?: number) => {
 
     if (
       member === group &&
-      command === `node ${root}/node_modules/vite/bin/vite.js` &&
+      (command === `node --env-file=${localDotenv} ${vite}` || command === `node ${vite}`) &&
       fs.existsSync(log)
     ) {
       // A manually started Vite in the same checkout does not inherit this log.
@@ -181,6 +188,8 @@ const freePort = async () => {
 }
 
 const dev = ['dev', '--codegen', 'disable', '--typecheck', 'disable']
+const seed = ['run', 'seed:populate']
+const hostname = Str.slice(0, 16)(createHash('sha256').update(root).digest('hex'))
 
 const shutdown = new AbortController()
 let foregroundExit: Promise<unknown> | undefined
@@ -212,10 +221,76 @@ if (action === 'dev') {
   })
 }
 
-const start = async () => {
-  const port = await freePort()
-  const hostname = Str.slice(0, 16)(createHash('sha256').update(root).digest('hex'))
-  const origin = `http://${hostname}.localhost:${port}`
+const initialize = async (stage: string) => {
+  // Convex initializes the anonymous deployment and downloads its backend and dashboard
+  // in an empty project. The app's functions are selected only after this exits.
+  fs.mkdirSync(cache, { recursive: true })
+  const downloadLock = new DatabaseSync(path.join(cache, 'setup.sqlite'))
+
+  try {
+    downloadLock.exec('PRAGMA busy_timeout=180000; BEGIN IMMEDIATE')
+
+    const versionArgs = fs.existsSync(versionFile)
+      ? ['--local-backend-version', fs.readFileSync(versionFile, 'utf-8')]
+      : []
+
+    const cloudPort = String(await freePort())
+    const sitePort = String(await freePort())
+    const ports = ['--local-cloud-port', cloudPort, '--local-site-port', sitePort]
+    const warm = [cli, ...dev, ...versionArgs, ...ports, '--start', 'kill -INT "$PPID"']
+
+    const result = spawnSync(process.execPath, warm, {
+      ...options,
+      cwd: stage,
+      timeout: 180_000,
+    })
+
+    assert.ifError(result.error)
+    assert.equal(result.status, 130, result.stderr || 'Convex local backend setup failed.')
+
+    const { backendVersion } = Schema.decodeSync(
+      Schema.fromJsonString(Schema.Struct({ backendVersion: Schema.String })),
+    )(fs.readFileSync(path.join(stage, '.convex/local/default/config.json'), 'utf-8'))
+
+    fs.writeFileSync(versionFile, backendVersion)
+
+    if (!fs.existsSync(state)) {
+      fs.writeFileSync(path.join(stage, 'convex.json'), json({ functions: '../../convex' }))
+      fs.renameSync(stage, state)
+    }
+  } finally {
+    downloadLock.close()
+  }
+}
+
+const prepare = async () => {
+  if (!fs.existsSync(state)) {
+    if (!fs.existsSync(cache)) {
+      // The optional setup command can repoint this symlink to a shared download cache.
+      const downloads = path.join(setup, 'convex-cache')
+      fs.mkdirSync(downloads, { recursive: true })
+      fs.mkdirSync(path.dirname(cache), { recursive: true })
+      fs.symlinkSync(downloads, cache, 'dir')
+    }
+
+    const stage = fs.mkdtempSync(path.join(setup, 'prepare.'))
+
+    try {
+      for (const name of ['package.json', 'node_modules']) {
+        fs.symlinkSync(path.join(root, name), path.join(stage, name))
+      }
+
+      await initialize(stage)
+    } finally {
+      fs.rmSync(stage, { recursive: true, force: true })
+    }
+  }
+
+  // --env-file makes CLI operations ignore .env and .env.local for target and auth selection.
+  fs.writeFileSync(selectionFile, 'CONVEX_DEPLOYMENT=anonymous:anonymous-agent\n')
+}
+
+const configure = (origin: string) => {
   const marker = path.resolve(state, 'configured')
 
   const settings = [
@@ -233,17 +308,25 @@ const start = async () => {
 
   run(['env', 'set', '--force'], `${Arr.join(settings, '\n')}\n`)
   fs.writeFileSync(marker, '')
+}
+
+const start = async () => {
+  const port = await freePort()
+  const origin = `http://${hostname}.localhost:${port}`
+  configure(origin)
   const log = fs.openSync(path.resolve(state, 'dev.log'), 'w')
 
+  // Convex writes both selected public URLs before invoking its --start command.
   const vite =
-    'cd "$AFFECT_ROOT/apps/web" && exec node "$AFFECT_ROOT/node_modules/vite/bin/vite.js"'
+    'cd "$AFFECT_ROOT/apps/web" && exec node --env-file="$AFFECT_LOCAL_DOTENV" "$AFFECT_ROOT/node_modules/vite/bin/vite.js"'
 
   const version = fs.readFileSync(versionFile, 'utf-8')
-  const args = [cli, ...dev, '--local-backend-version', version, '--start', vite]
+  const args = [cli, ...dev, ...selection, '--local-backend-version', version, '--start', vite]
 
   const frontend = {
     AFFECT_ROOT: root,
     AFFECT_LOCAL: '1',
+    AFFECT_LOCAL_DOTENV: localDotenv,
     PORT: String(port),
     SITE_URL: origin,
     VITE_SITE_URL: origin,
@@ -296,41 +379,8 @@ const saved = Schema.decodeSync(
 let data = fs.existsSync(runtime) ? saved(fs.readFileSync(runtime, 'utf-8')) : undefined
 
 if (action === 'setup') {
-  // Warm both CLI downloads against an empty project. A repeat setup never pushes to app data.
   assert.ok(argument !== undefined, 'Setup requires a staging directory.')
-
-  const downloadLock = new DatabaseSync(path.join(cache, 'setup.sqlite'))
-  downloadLock.exec('PRAGMA busy_timeout=180000; BEGIN IMMEDIATE')
-
-  const versionArgs = fs.existsSync(versionFile)
-    ? ['--local-backend-version', fs.readFileSync(versionFile, 'utf-8')]
-    : []
-
-  const cloudPort = String(await freePort())
-  const sitePort = String(await freePort())
-  const ports = ['--local-cloud-port', cloudPort, '--local-site-port', sitePort]
-  const warm = [cli, ...dev, ...versionArgs, ...ports, '--start', 'kill -INT "$PPID"']
-
-  const result = spawnSync(process.execPath, warm, {
-    ...options,
-    cwd: argument,
-    env: { ...env, CONVEX_VERBOSE: '1' },
-    timeout: 180_000,
-  })
-
-  const version = /Ensuring backend binary downloaded for version (?<version>\S+)/u.exec(
-    result.stderr,
-  )?.groups?.['version']
-
-  assert.ok(result.status === 130 && version !== undefined, 'Convex local backend setup failed.')
-
-  if (!fs.existsSync(state)) {
-    fs.writeFileSync(path.join(argument, 'convex.json'), json({ functions: '../../convex' }))
-    fs.renameSync(argument, state)
-  }
-
-  fs.writeFileSync(versionFile, version)
-  downloadLock.close()
+  await initialize(argument)
 } else if (action === 'stop-owned') {
   if (data?.pid === Number(argument)) {
     await stop(data?.pid)
@@ -340,8 +390,6 @@ if (action === 'setup') {
 
   if (action === 'reset') {
     // A fresh anonymous identity requires an online keygen lookup. Keep its CLI config.
-    const deployment = path.join(state, '.convex/local/default')
-
     if (fs.existsSync(deployment)) {
       for (const name of fs.readdirSync(deployment)) {
         if (name !== 'config.json') {
@@ -354,6 +402,11 @@ if (action === 'setup') {
       fs.rmSync(path.join(state, name), { force: true })
     }
   }
+} else if (action === 'seed' && (data === undefined || !running(data.pid))) {
+  await stop(data?.pid)
+  await prepare()
+  configure(`http://${hostname}.localhost`)
+  run([...seed, '--push', '--codegen', 'disable', '--typecheck', 'disable'])
 } else {
   if (action === 'dev' && data !== undefined && running(data.pid)) {
     throw new Error('Local Convex is already running. Stop it with bun run local:stop first.')
@@ -363,11 +416,14 @@ if (action === 'setup') {
     assert.ok(action === 'start' || action === 'dev', 'Run local:start first.')
 
     await stop(data?.pid)
+    await prepare()
     data = await start()
+  } else {
+    await prepare()
   }
 
   if (action === 'seed' || argument === '--seed') {
-    run(['run', 'seed:populate'])
+    run(seed)
   }
 
   if ((action === 'start' || action === 'dev') && !shutdown.signal.aborted) {

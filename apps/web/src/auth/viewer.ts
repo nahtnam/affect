@@ -3,6 +3,7 @@ import { createIsomorphicFn, createServerFn } from '@tanstack/react-start'
 import { setResponseHeaders } from '@tanstack/react-start/server'
 import { createConvexRouteQuery } from 'convex-route-query'
 import { ConvexHttpClient } from 'convex/browser'
+import type { FunctionReturnType } from 'convex/server'
 import { DateTime } from 'effect'
 
 import { env } from '#/env'
@@ -52,7 +53,7 @@ export const liveRouteViewer = ({
 
   const transport = convexQueryClient.convexClient.connectionState()
 
-  const viewer = queryClient.getQueryState<Awaited<ReturnType<typeof readViewer>>>(
+  const viewer = queryClient.getQueryState<FunctionReturnType<typeof api.auth.currentUser>>(
     viewerQuery.options().queryKey,
   )
 

@@ -1,0 +1,318 @@
+import { Array, Effect, Option, Schema, String } from 'effect'
+
+import { isPreviewEmailAddress } from '../convex/lib/previewEmailAddress'
+
+const maxProjectLength = 40
+
+const repositoryName = Schema.String.check(Schema.isPattern(/^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/u))
+
+const repositoryOwner = Schema.String.check(
+  Schema.isPattern(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/u),
+)
+
+const hostname = Schema.String.check(
+  Schema.isPattern(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u),
+  Schema.isMaxLength(253),
+)
+
+const cloudflareId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/u))
+
+const numericId = Schema.String.check(
+  Schema.isPattern(/^[1-9]\d*$/u),
+  Schema.makeFilter((input) => Number.isSafeInteger(Number(input))),
+)
+
+const actionStage = Schema.String.check(Schema.isPattern(/^(?:prod|pr-[1-9][0-9]{0,8})$/u))
+
+const repositoryTarget = Schema.Struct({
+  name: repositoryName,
+  owner: repositoryOwner,
+  repositoryId: numericId,
+  accountId: cloudflareId,
+  stage: actionStage,
+})
+
+const activeZones = Schema.Struct({
+  success: Schema.Literal(true),
+  result: Schema.Array(
+    Schema.Struct({
+      id: cloudflareId,
+      name: hostname,
+      status: Schema.Literal('active'),
+      account: Schema.Struct({ id: cloudflareId }),
+    }),
+  ),
+  result_info: Schema.Struct({ total_count: Schema.Int }),
+})
+
+export const findActiveZoneId = Effect.fnUntraced(function* resolveActiveZone<E, R>({
+  domain,
+  accountId,
+  readCloudflare,
+}: {
+  domain: string
+  accountId: string
+  readCloudflare: (path: string) => Effect.Effect<unknown, E, R>
+}) {
+  const labels = String.split(domain, '.')
+
+  for (const index of labels.slice(0, -1).keys()) {
+    const name = Array.join(labels.slice(index), '.')
+
+    const body = yield* readCloudflare(
+      `zones?name=${name}&status=active&account.id=${accountId}&match=all`,
+    )
+
+    const zones = Schema.decodeUnknownOption(activeZones)(body)
+
+    if (Option.isNone(zones)) {
+      return yield* Effect.die(new Error('Cloudflare could not verify the active DNS zone.'))
+    }
+
+    const {
+      result,
+      result_info: { total_count: count },
+    } = zones.value
+
+    if (result.length === 0 && count === 0) {
+      continue
+    }
+
+    const [zone] = result
+
+    if (
+      count !== 1 ||
+      result.length !== 1 ||
+      zone?.name !== name ||
+      zone.account.id !== accountId
+    ) {
+      return yield* Effect.die(
+        new Error('Cloudflare returned an ambiguous or mismatched DNS zone.'),
+      )
+    }
+
+    return zone.id
+  }
+
+  return yield* Effect.die(
+    new Error('Set appDomain to a hostname in an active zone visible to the Cloudflare token.'),
+  )
+})
+
+export const workersSubdomain = Schema.Struct({
+  success: Schema.Literal(true),
+  result: Schema.Struct({
+    subdomain: Schema.String.check(Schema.isPattern(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u)),
+  }),
+})
+
+export const workersDevSetup =
+  'Check the workers.dev subdomain under Workers & Pages in the selected Cloudflare account.'
+
+const previewAccess = (input: string | undefined) => {
+  if (input === undefined || input === '') {
+    return { kind: 'cloudflare' as const }
+  }
+
+  const emails = Array.map(String.trim)(String.split(input, ','))
+
+  if (!Array.every(isPreviewEmailAddress)(emails)) {
+    throw new Error('ALCHEMY_ACCESS_EMAILS must contain full email addresses.')
+  }
+
+  return { kind: 'email' as const, emails }
+}
+
+export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain: string }) => {
+  if ((env['ALCHEMY_CLOUDFLARE_ACCOUNT_ID'] ?? '') === '') {
+    throw new Error('Set the GitHub Actions variable ALCHEMY_CLOUDFLARE_ACCOUNT_ID for this app.')
+  }
+
+  const repository = env['GITHUB_REPOSITORY'] ?? ''
+  const [owner, name] = String.split(repository, '/')
+
+  const parsed = Schema.decodeUnknownOption(repositoryTarget)({
+    name,
+    owner: env['GITHUB_REPOSITORY_OWNER'],
+    repositoryId: env['GITHUB_REPOSITORY_ID'],
+    accountId: env['ALCHEMY_CLOUDFLARE_ACCOUNT_ID'],
+    stage: env['ALCHEMY_STAGE'],
+  })
+
+  if (parsed._tag === 'None') {
+    throw new Error('Invalid GitHub repository, repository ID, deploy stage, or provider target.')
+  }
+
+  const target = parsed.value
+  const { name: repoName, ...identity } = target
+
+  if (
+    !Schema.is(repositoryOwner)(owner) ||
+    repository !== `${owner}/${repoName}` ||
+    String.toLowerCase(owner) !== String.toLowerCase(target.owner)
+  ) {
+    throw new Error('GitHub repository does not match the target owner and project.')
+  }
+
+  const lowercaseName = String.toLowerCase(repoName)
+  const separated = String.replaceAll(/[^a-z0-9]+/gu, '-')(lowercaseName)
+  const slug = String.replaceAll(/^-|-$/gu, '')(separated)
+
+  const readable = /^[a-z]/u.test(slug) ? slug : `app-${slug}`
+
+  // Reserve the full ID before trimming the slug. The longest PR suffix adds
+  // 13 characters to the 40-character project name, within Alchemy's 54 for Workers.
+  const suffix = `-r${Number(target.repositoryId).toString(36)}`
+  const prefix = String.takeLeft(readable, maxProjectLength - suffix.length)
+  const project = `${String.replace(/-$/u, '')(prefix)}${suffix}`
+
+  if (target.stage === 'prod') {
+    const mailDomain = `mail.${domain}`
+
+    if (!Schema.is(hostname)(domain) || !Schema.is(hostname)(mailDomain)) {
+      throw new Error('Set appDomain to a hostname without a scheme or path.')
+    }
+
+    return {
+      ...identity,
+      repository,
+      project,
+      production: true as const,
+      worker: project,
+      hostname: domain,
+      mailDomain,
+    }
+  }
+
+  return {
+    ...identity,
+    repository,
+    project,
+    production: false as const,
+    worker: `${project}-${target.stage}`,
+    previewAccess: previewAccess(env['ALCHEMY_ACCESS_EMAILS']),
+  }
+}
+
+const sha = Schema.String.check(Schema.isPattern(/^[0-9a-f]{40}$/u))
+const closedAt = Schema.String.check(Schema.isPattern(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/u))
+const main = 'refs/heads/main'
+
+const validEvent = (production: boolean, event: string | undefined) =>
+  production ? event === 'push' : event === 'pull_request' || event === 'pull_request_target'
+
+const cliArgs = (command: string, stage: string) => [
+  command,
+  '--no-input',
+  '--yes',
+  '--env-file',
+  '/dev/null',
+  '--stage',
+  stage,
+]
+
+const invalid = () =>
+  new Error('Expected an authorized GitHub Actions event and matching Alchemy stage.')
+
+export const checkedRequest = ({
+  target,
+  env,
+  args,
+  event: payload,
+}: {
+  target: ReturnType<typeof actionsTarget>
+  env: NodeJS.ProcessEnv
+  args: string[]
+  event: string
+}) => {
+  const parsedEvent = Schema.decodeOption(Schema.fromJsonString(Schema.Json))(payload)
+
+  if (Option.isNone(parsedEvent)) {
+    throw invalid()
+  }
+
+  const event = parsedEvent.value
+  const close = env['GITHUB_EVENT_NAME'] === 'pull_request_target'
+  const command = close ? 'destroy' : 'deploy'
+  const expected = cliArgs(command, target.stage)
+  const id = Schema.Literal(Number(target.repositoryId))
+
+  const repository = Schema.Struct({
+    id,
+    full_name: Schema.Literal(target.repository),
+    default_branch: Schema.Literal('main'),
+    private: Schema.Literal(true),
+    fork: Schema.Literal(false),
+  })
+
+  if (
+    !validEvent(target.production, env['GITHUB_EVENT_NAME']) ||
+    env['GITHUB_ACTIONS'] !== 'true' ||
+    env['CI'] !== 'true' ||
+    !Array.makeEquivalence(String.Equivalence)(args, expected) ||
+    !Schema.is(sha)(env['GITHUB_SHA']) ||
+    !Schema.is(Schema.Struct({ repository }))(event)
+  ) {
+    throw invalid()
+  }
+
+  if (target.production) {
+    if (
+      env['GITHUB_REF'] !== main ||
+      !Schema.is(
+        Schema.Struct({
+          ref: Schema.Literal(main),
+          deleted: Schema.Literal(false),
+          after: Schema.Literal(env['GITHUB_SHA']),
+        }),
+      )(event)
+    ) {
+      throw invalid()
+    }
+
+    return { close: false as const }
+  }
+
+  const number = Number(String.slice(3)(target.stage))
+
+  const pr = Schema.Struct({
+    number: Schema.Literal(number),
+    state: Schema.Literal(close ? 'closed' : 'open'),
+    base: Schema.Struct({ ref: Schema.Literal('main'), repo: repository }),
+    head: Schema.Struct({ sha, repo: Schema.Struct({ id }) }),
+    closed_at: close ? closedAt : Schema.Null,
+  })
+
+  const checked = Schema.decodeUnknownOption(
+    Schema.Struct({
+      action: close
+        ? Schema.Literal('closed')
+        : Schema.Literals(['opened', 'reopened', 'synchronize']),
+      number: Schema.Literal(number),
+      pull_request: pr,
+    }),
+  )(event)
+
+  if (
+    Option.isNone(checked) ||
+    env['GITHUB_REF'] !== (close ? main : `refs/pull/${number}/merge`)
+  ) {
+    throw invalid()
+  }
+
+  if (!close) {
+    return { close: false as const }
+  }
+
+  // A retry must still describe the same closure. main may have advanced since then.
+  const expectedPr = checked.value.pull_request
+
+  return {
+    close: true as const,
+    path: `repos/${target.repository}/pulls/${number}`,
+    current: (live: Schema.Json) =>
+      Schema.is(pr)(live) &&
+      live.head.sha === expectedPr.head.sha &&
+      live.closed_at === expectedPr.closed_at,
+  }
+}

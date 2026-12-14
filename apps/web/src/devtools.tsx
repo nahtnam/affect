@@ -14,7 +14,7 @@ export const affectEmailsPlugin: TanStackDevtoolsReactPlugin = {
   },
 }
 
-const plugins = [affectEmailsPlugin]
+const plugins = import.meta.env.AFFECT_LOCAL ? [] : [affectEmailsPlugin]
 
 export const Devtools = () => (
   <TanStackDevtools

@@ -1,13 +1,22 @@
 import { Effect, Result, Schema, String } from 'effect'
 import { HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http'
 
+import { appName } from '../app-config'
 import { env as deployment } from './_generated/server'
-import { emailEnvironment, emailPreviewSender, emailSenderName } from './env'
+import {
+  emailEnvironment,
+  emailPreviewSender,
+  emailSenderName,
+  isEmailCaptureDisabled,
+  previewEmailRecipients,
+} from './env'
 
 class EmailDeliveryError extends Schema.TaggedError<
   EmailDeliveryError,
   { readonly brand: unique symbol }
 >()('EmailDeliveryError', { message: Schema.String }) {}
+
+export const emailDeliveryErrorMessage = 'Could not send sign-in code.'
 
 const emailResponse = Schema.Struct({
   result: Schema.Struct({
@@ -20,7 +29,8 @@ const emailResponse = Schema.Struct({
 export const previewInboxSecret = () => {
   const secret = deployment.PREVIEW_INBOX_SECRET
 
-  return secret !== undefined &&
+  return !isEmailCaptureDisabled() &&
+    secret !== undefined &&
     secret.length >= 32 &&
     deployment.PREVIEW_INBOX_CLOUD_URL !== undefined &&
     deployment.PREVIEW_INBOX_CLOUD_URL !== '' &&
@@ -40,7 +50,7 @@ export type RenderedEmail = {
 
 const renderVerificationEmail = (to: string, otp: string, from?: string): RenderedEmail => {
   const message = {
-    subject: 'Your Affect verification code',
+    subject: `Your ${appName} verification code`,
     text: `Your verification code is ${otp}. It expires in 5 minutes. If you did not request this code, you can ignore this email.`,
     to,
   }
@@ -48,7 +58,7 @@ const renderVerificationEmail = (to: string, otp: string, from?: string): Render
   return from === undefined ? message : { ...message, from }
 }
 
-export const sendVerificationCode = Effect.fn('sendVerificationCode')(
+const deliverVerificationCode = Effect.fn('sendVerificationCode')(
   function* sendVerificationCodeProgram(
     email: string,
     otp: string,
@@ -119,5 +129,19 @@ export const sendVerificationCode = Effect.fn('sendVerificationCode')(
       httpStatus: failure._tag === 'HttpClientError' ? (failure.response?.status ?? null) : null,
     }),
   ),
-  Effect.mapError(() => EmailDeliveryError.make({ message: 'Could not send sign-in code.' })),
+  Effect.mapError(() => EmailDeliveryError.make({ message: emailDeliveryErrorMessage })),
 )
+
+export const sendVerificationCode = Effect.fnUntraced(function* sendVerificationCode(
+  email: string,
+  otp: string,
+  capture?: (message: RenderedEmail) => void,
+) {
+  const recipients = previewEmailRecipients()
+
+  if (recipients !== undefined && (capture !== undefined || !recipients.includes(email))) {
+    return yield* EmailDeliveryError.make({ message: emailDeliveryErrorMessage })
+  }
+
+  return yield* deliverVerificationCode(email, otp, capture)
+})

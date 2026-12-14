@@ -60,10 +60,26 @@ describe('server identity lookup', () => {
     const tokenRequest = endpoint.mock.calls[0]?.[1]
     const sessionRequest = endpoint.mock.calls[1]?.[1]
 
+    expect({
+      tokenRedirect: tokenRequest?.redirect,
+      sessionRedirect: sessionRequest?.redirect,
+      sharedSignal: sessionRequest?.signal === tokenRequest?.signal,
+    }).toStrictEqual({ tokenRedirect: 'manual', sessionRedirect: 'manual', sharedSignal: true })
     expect(tokenRequest?.signal).toBeInstanceOf(AbortSignal)
-    expect(sessionRequest?.signal).toBe(tokenRequest?.signal)
     request.abort()
     expect(tokenRequest?.signal?.aborted).toBeTruthy()
+  })
+
+  it('rejects a session confirmation redirect', async () => {
+    const endpoint = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(Response.redirect('https://fixture.convex.site/application'))
+
+    await expect(
+      Effect.runPromise(readSessionToken({ ...lookup, fetchEndpoint: endpoint })),
+    ).rejects.toThrow('Could not verify your session.')
+    expect(endpoint).toHaveBeenCalledTimes(2)
   })
 
   it('fails closed when the same token 401 masks an adapter error', async () => {
