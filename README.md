@@ -88,7 +88,7 @@ Set the current Actions names before switching from an earlier Alchemy workflow.
 
 #### Configure the app and push
 
-1. For deployment, set `appName` (for example, `Harbor & Pine`) and `appDomain` (for example, `desk.example.com`) in `app-config.ts`. Use any display name for `appName`. It supplies defaults for authentication and email and does not identify hosted resources. The repository name supplies the deployment slug. After lowercasing, it must start with a letter, use letters, digits and hyphens, fit in 40 characters, and avoid a trailing `-pr-<number>`. Choose an unused hostname without a scheme or path in an active zone visible to the deployment token. Production uses the most specific matching zone and provisions `auth@mail.<appDomain>`.
+1. For deployment, set `appName` (for example, `Harbor & Pine`) and `appDomain` (for example, `desk.example.com`) in `app-config.ts`. Use any display name for `appName`. It supplies defaults for authentication and email and does not identify hosted resources. Use a repository name up to 40 characters, starting with a letter and using letters, digits and single hyphens. Choose an unused hostname without a scheme or path in an active Cloudflare zone.
 2. Set any declared app-specific Actions values before the first push. Commit the configuration and push with a login allowed to write workflows. For an existing repository, verify `origin` and the default branch first.
 
    ```sh
@@ -99,7 +99,11 @@ Set the current Actions names before switching from an earlier Alchemy workflow.
 
 Each eligible checked push validates inputs, reconciles repository preferences, then runs native Alchemy. All three jobs confirm the checked commit is still `main`. The workflow enables squash-only merges, disables Issues, Projects and Wiki, and allows Actions to create and approve pull requests. Only production can bootstrap or upgrade the shared state store. Roll out Alchemy versions that change its store protocol across apps sharing that store before relying on older workflows to deploy or close previews.
 
-Renaming the repository or changing the production hostname requires moving the existing resources and their deployment state. You can change the display name independently. Close active previews before clearing `appDomain` to switch back to checks only.
+**Names and URLs.** The Worker and Convex project use the repository slug plus a short, lossless encoding of its GitHub repository ID. For example, repository ID 612 gives `harbor-pine-rh0` and PR 12 gets `harbor-pine-rh0-pr-12.<account>.workers.dev`. For long names, only the readable slug is shortened. Two repositories with the same slug get different names, even on shared provider accounts. The production site still uses `appDomain`. Use a distinct production hostname for each app.
+
+**Email sending.** If `appDomain` is `desk.example.com`, Cloudflare verifies `mail.desk.example.com` as a sending domain and manages the sending DNS records. Convex sends production sign-in codes from `auth@mail.desk.example.com` using the delivery token. This setup creates no mailbox. [Cloudflare Email Sending subdomains](https://developers.cloudflare.com/email-service/configuration/subdomains/)
+
+You can change `appName` independently. Coordinate repository renames, provider moves and domain changes with the existing deployment state. Close active previews before clearing `appDomain`. If this repository already has a stack under the earlier naming scheme in the selected Cloudflare account and Convex team, keep using that revision until its resources have been reviewed. The new stack stops when it sees legacy stages and leaves those resources in place.
 
 #### Update from the template
 
@@ -158,7 +162,7 @@ APP_SERVICE_KEY: ${{ secrets.APP_PRODUCTION_SERVICE_KEY }}
 APP_SERVICE_KEY: ${{ secrets.APP_PREVIEW_SERVICE_KEY }}
 ```
 
-Convex validators are derived from `app-env.ts`. Checks compare both mapping lists with the declaration, including optional keys. The stack validates required values before contacting providers. The built-in production email token keeps its separate mapping. To rotate a value, replace its GitHub secret and start a new run for that stage.
+Set the deployment values in GitHub Actions. The checked workflow passes the selected stage's inputs to Alchemy, which writes Convex bindings to that deployment and Worker bindings to that Worker. Convex reads its own deployment environment. Use `app-env.ts` to declare and validate custom bindings, and the named YAML maps to choose their GitHub values. The stack validates required values before contacting providers. The built-in production email token keeps its separate mapping. To rotate a value, replace its GitHub secret and start a new run for that stage. [Convex deployment environment](https://docs.convex.dev/production/environment-variables)
 
 Use `appSecret('APP_SERVICE_KEY')` from `convex/env.ts` on the Convex side. In a Worker `.server.ts` file, import the Node-compatible environment. [Cloudflare Worker secret bindings](https://developers.cloudflare.com/workers/configuration/secrets/)
 
@@ -182,9 +186,9 @@ gh variable set PUBLIC_PREVIEW_PR_12 --body true --repo OWNER/harbor-pine
 
 To restore Access, set it to `false` and successfully redeploy that PR. Remove a closed PR's variable before reopening it if it should be private. Verify access after each change, especially following a failed run. Preview Worker HTML carries the best-effort `X-Robots-Tag: noindex` crawler hint.
 
-Closing or merging an eligible PR runs `alchemy destroy` from the trusted `main` workflow. It shares the preview's queue, confirms the PR is still closed, and verifies the recorded resource identities before native Alchemy plans the teardown. A reopen during planning or teardown can race the close. The Worker must be gone before Access is removed. Closing can permanently remove preview data.
+Closing or merging an eligible PR runs native `alchemy destroy` from trusted `main`. It shares the preview's queue and checks that the same PR head is still closed before contacting providers. Alchemy deletes the Worker before its Access app and Convex preview. Reopening during cleanup can race the close. Closing can permanently remove preview data.
 
-After a transient provider or build failure, fix the reported cause and rerun the failed job for the same stage. Alchemy resumes an update with the recorded resource identity. After a failed first Worker build, a rerun or PR close can proceed when Cloudflare confirms that the Worker is absent. If the PR reopened during cleanup, close it again and let cleanup finish before reopening it. For an interrupted create, pending replacement or resource mismatch, give the failed run to an agent who can inspect that app's deployment. In the existing `affect-org-state` store, locate `affect-org-<Cloudflare account ID>-<Convex team ID>-<GitHub repository ID>/<stage>` for `prod` or `pr-<number>`. Compare the recorded IDs with Cloudflare and Convex before approving any repair. Keep state values out of logs. A production email subdomain with only a matching name cannot resume a recorded deployment.
+Affect uses the installed providers for reconciliation and cleanup. The pinned Access provider may leave an Access app behind after a rejected delete, and an unchanged deploy may leave a policy edited in the dashboard as-is. Verify the policy when changing preview visibility. If a failed job or leftover resource needs investigation, give an agent the run and its exact stage. In `affect-org-state`, inspect `affect-repo-<Cloudflare account ID>-<Convex team ID>-<GitHub repository ID>/<stage>`. Earlier stacks in the same store start with `affect-org-`. Compare the recorded IDs with the Worker, Access app, Email Sending subdomain or Convex deployment before approving repair. In particular, check for a missing sender ID or a changed Convex production default before rerunning a stack with manual provider changes. Keep state values out of logs.
 
 A disabled workflow or a missed close event leaves no run to retry. Inspect that stage before clearing `appDomain` or retiring the app. There is no automatic backfill.
 

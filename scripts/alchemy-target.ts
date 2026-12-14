@@ -2,10 +2,11 @@ import { Array, Effect, Option, Schema, String } from 'effect'
 
 import { isPreviewEmailAddress } from '../convex/lib/previewEmailAddress'
 
-const slug = Schema.String.check(
+const maxProjectLength = 40
+
+const repositorySlug = Schema.String.check(
   Schema.isPattern(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u),
-  Schema.isMaxLength(40),
-  Schema.makeFilter((value) => !/-pr-[0-9]+$/u.test(value)),
+  Schema.isMaxLength(maxProjectLength),
 )
 
 const hostname = Schema.String.check(
@@ -23,7 +24,7 @@ const numericId = Schema.String.check(
 const actionStage = Schema.String.check(Schema.isPattern(/^(?:prod|pr-[1-9][0-9]{0,8})$/u))
 
 const repositoryTarget = Schema.Struct({
-  project: slug,
+  slug: repositorySlug,
   owner: Schema.String.check(Schema.isPattern(/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/iu)),
   repositoryId: numericId,
   accountId: cloudflareId,
@@ -145,7 +146,7 @@ export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain:
   const normalized = String.toLowerCase(repository)
 
   const parsed = Schema.decodeUnknownOption(repositoryTarget)({
-    project: String.split(normalized, '/')[1],
+    slug: String.split(normalized, '/')[1],
     owner: env['GITHUB_REPOSITORY_OWNER'],
     repositoryId: env['GITHUB_REPOSITORY_ID'],
     accountId: env['ALCHEMY_CLOUDFLARE_ACCOUNT_ID'],
@@ -157,11 +158,17 @@ export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain:
   }
 
   const target = parsed.value
-  const { project } = target
+  const { slug, ...identity } = target
 
-  if (normalized !== `${String.toLowerCase(target.owner)}/${project}`) {
+  if (normalized !== `${String.toLowerCase(target.owner)}/${slug}`) {
     throw new Error('GitHub repository does not match the target owner and project.')
   }
+
+  // Reserve the full ID before trimming the slug. The longest PR suffix adds
+  // 13 characters to the 40-character project name, within Alchemy's 54 for Workers.
+  const suffix = `-r${Number(target.repositoryId).toString(36)}`
+  const prefix = String.takeLeft(slug, maxProjectLength - suffix.length)
+  const project = `${String.replace(/-$/u, '')(prefix)}${suffix}`
 
   if (target.stage === 'prod') {
     const mailDomain = `mail.${domain}`
@@ -171,8 +178,9 @@ export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain:
     }
 
     return {
-      ...target,
+      ...identity,
       repository,
+      project,
       production: true as const,
       worker: project,
       hostname: domain,
@@ -181,43 +189,13 @@ export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain:
   }
 
   return {
-    ...target,
+    ...identity,
     repository,
+    project,
     production: false as const,
     worker: `${project}-${target.stage}`,
     previewAccess: previewAccess(env['ALCHEMY_ACCESS_EMAILS']),
   }
-}
-
-type WorkerDomain = { hostname: string; previews_enabled?: boolean | undefined }
-
-export const workerIngressIssue = ({
-  target,
-  workersDev,
-  domains,
-}: {
-  target: { production: boolean; hostname: string }
-  workersDev: { enabled: boolean; previews_enabled: boolean }
-  domains: readonly WorkerDomain[]
-}) => {
-  if (
-    (target.production && workersDev.enabled) ||
-    Array.some<WorkerDomain>((domain) => domain.hostname !== target.hostname)(domains)
-  ) {
-    const deployment = target.production ? 'production' : 'preview'
-
-    return `Retire the existing ${deployment} hostname before moving this Worker to a different host.`
-  }
-
-  if (
-    !target.production &&
-    (workersDev.previews_enabled ||
-      Array.some<WorkerDomain>((domain) => domain.previews_enabled === true)(domains))
-  ) {
-    return 'Disable existing alternate preview URLs before publishing an Access-protected preview.'
-  }
-
-  return null
 }
 
 const sha = Schema.String.check(Schema.isPattern(/^[0-9a-f]{40}$/u))

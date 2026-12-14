@@ -19,8 +19,10 @@ const instances: string[] = []
 const source = fileURLToPath(new URL('../', import.meta.url))
 const accountId = String.repeat(32)('a')
 const appId = 'efc9e8f3-bfa6-45d0-859d-6199258b4a50'
-const stack = `affect-org-${accountId}-42-105`
-const worker = 'affect-pr-12'
+const stack = `affect-repo-${accountId}-42-105`
+const legacyStack = `affect-org-${accountId}-42-105`
+const project = 'affect-r2x'
+const worker = `${project}-pr-12`
 const domain = `${worker}.example.workers.dev`
 
 const repo = {
@@ -54,68 +56,7 @@ const deployment = {
 
 type FixtureFields = Record<string, Schema.Json>
 
-const row = (
-  fqn: string,
-  resourceType: string,
-  props: FixtureFields,
-  attr: FixtureFields,
-  downstream: string[] = [],
-) => ({
-  fqn,
-  logicalId: fqn,
-  resourceType,
-  status: 'created',
-  downstream,
-  props,
-  attr,
-  instanceId: `instance-${fqn}`,
-  providerVersion: 0,
-  bindings: [],
-  removalPolicy: 'destroy',
-})
-
-const project = row(
-  'Project',
-  'Convex.Project',
-  { name: 'affect' },
-  { projectId: 27, teamId: 42, name: 'affect', prodDeploymentName: 'proud-cat-456' },
-)
-
-const backend = row(
-  'Backend',
-  'Convex.Deployment',
-  { type: 'preview', name: 'pr-12', project: { projectId: 27 } },
-  {
-    type: 'preview',
-    name: deployment.name,
-    projectId: 27,
-    previewName: 'pr-12',
-    reference: deployment.reference,
-  },
-  ['Website'],
-)
-
-const access = row(
-  'PreviewAccess',
-  'Cloudflare.Access.Application',
-  { type: app.type, domain },
-  { ...app, accountId, applicationId: app.id },
-  ['Website'],
-)
-
-const website = row(
-  'Website',
-  'Cloudflare.Worker',
-  { name: worker },
-  { workerName: worker, workerId: 'worker-id', accountId },
-)
-
-const secret = row('AuthSecret', 'Alchemy.Random', {}, { text: { __redacted__: 'synthetic' } }, [
-  'Backend',
-])
-
 const productionEmail = { APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN: 'fixture-delivery' }
-const stageRows = { Website: website, PreviewAccess: access, Backend: backend, AuthSecret: secret }
 const workerDelete = `DELETE /workers/scripts/${worker}`
 const accessDelete = `DELETE /access/apps/${appId}`
 const convexDelete = `POST /v1/deployments/${deployment.name}/delete`
@@ -142,16 +83,10 @@ globalThis.fetch = async (input, init) => {
       process.env.ALCHEMY_ACCESS_EMAILS || process.env.APP_SERVICE || process.env.GH_TOKEN) {
     throw new Error('Inherited provider token')
   }
-  if (path === '/repos/test/affect/pulls/12') {
-    const live = data.live
-    if (data.reopen) data.live = {...live,state:'open',closed_at:null}
-    return Response.json(live)
-  }
+  if (path === '/repos/' + data.repository + '/pulls/12') return Response.json(data.live)
   if (path === '/v1/token_details') return Response.json({type:'teamToken',teamId:42})
-  if (path === '/v1/projects/27/list_deployments' && url.search === '?deploymentType=prod&isDefault=true')
-    return Response.json([{projectId:27,name:'proud-cat-456',deploymentType:'prod',isDefault:true,reference:'production',...data.production}])
   if (path === '/workers/subdomain') return ok({subdomain:'example'})
-  if (path === '/workers/domains') return ok(data.domains ?? [])
+  if (path === '/workers/domains') return ok([])
   if (path === '/workers/scripts/affect-org-state/settings') {
     if (data.missing) return absent(10007,'missing worker')
     return ok({bindings:[{type:'plain_text',name:'ALCHEMY_STATE_STORE_VERSION',text:data.outdated?'7':'8'}]})
@@ -159,11 +94,12 @@ globalThis.fetch = async (input, init) => {
   if (url.host === 'affect-org-state.example.workers.dev') {
     if (path === '/') return ok({})
     if (path === '/state/stacks') return Response.json([data.stack])
+    if (path === '/state/stacks/' + data.legacyStack + '/stages') return Response.json(data.legacyStages ?? [])
     const prefix = '/state/stacks/' + data.stack
     if (path === prefix && method === 'DELETE' && url.search === '?stage=pr-12') return new Response(null,{status:204})
     if (!path.startsWith(prefix + '/stages/')) throw new Error('wrong stack')
     const [stage,kind,id] = path.slice((prefix + '/stages/').length).split('/')
-    if (kind === 'replaced-resources') return Response.json(data.pending ?? [])
+    if (kind === 'replaced-resources') return Response.json([])
     if (kind === 'output') return Response.json({})
     const rows = data[stage]
     if (!id) return Response.json(Object.keys(rows))
@@ -171,15 +107,9 @@ globalThis.fetch = async (input, init) => {
     if (method === 'PUT') { rows[id] = await req.json(); persist() }
     return Response.json(rows[id] ?? null)
   }
-  const tags = ['alchemy:stack:'+data.stack,'alchemy:stage:pr-12','alchemy:id:Website']
-  if (path === '/workers/scripts') {
-    return ok([{id:data.worker,tag:'worker-id',tags:data.foreign ? [] : tags}])
-  }
-  if (path === '/workers/scripts/' + data.worker + '/subdomain' || path === '/workers/scripts/' + data.worker + '/settings')
-    return data.workerPresent ? ok({enabled:true,previews_enabled:false,bindings:[],tags}) : absent(10007,'missing worker')
   if (path === '/workers/scripts/' + data.worker && method === 'DELETE') {
     if (data.denyWorker) return denied()
-    data.workerPresent = !!data.keepWorker; persist(); return ok({id:data.worker})
+    data.workerPresent = false; persist(); return ok({id:data.worker})
   }
   if (path === '/access/apps' && method === 'GET') {
     return ok(data.accessPresent ? [data.app] : [])
@@ -200,23 +130,17 @@ globalThis.fetch = async (input, init) => {
   if (path === '/v1/deployments/' + data.deployment.name) return data.backendPresent ?
     Response.json(data.deployment) : Response.json({code:'DeploymentNotFound'},{status:404})
   if (path === '/v1/deployments/' + data.deployment.name + '/delete' && method === 'POST') {
-    if (data.denyConvex) return denied()
     data.backendPresent = false; persist(); return new Response(null,{status:204})
   }
   if (path === '/client/v4/zones') return ok([{id:'1'.repeat(32),account:{id:data.accountId},status:'active',name:'app.example.test'}])
   const mailPath = '/client/v4/zones/' + '1'.repeat(32) + '/email/sending/subdomains'
-  const ownMail = { tag:'mail-id', name:'mail.app.example.test', enabled:true, preview_enabled:false }
-  const foreignMail = { ...ownMail, tag:'foreign-mail-id', preview_enabled:true }
   if (method === 'POST' && path === mailPath) {
-    data.mail = ownMail; persist(); return ok(data.mail)
+    data.mail = {tag:'mail-id',name:'mail.app.example.test',enabled:true,preview_enabled:false}
+    persist()
+    return ok(data.mail)
   }
-  if (method === 'GET' && path === mailPath) return ok(data.foreignMail ? [foreignMail] : data.mail ? [data.mail] : [])
-  if (method === 'GET' && path === mailPath + '/mail-id') {
-    if (data.mailStatus) return Response.json({ detail:'fixture-private-response' }, { status:data.mailStatus })
-    return data.foreignMail ? absent(2033, 'Sending Subdomain Not Found') : ok(data.mail)
-  }
-  if (method === 'PATCH' && path === mailPath + '/foreign-mail-id') return ok({ ...foreignMail, preview_enabled:false })
-  if (path.endsWith('/dns_records')) return ok([])
+  if (method === 'GET' && path === mailPath) return ok(data.mail ? [data.mail] : [])
+  if (method === 'GET' && path === mailPath + '/mail-id') return ok(data.mail)
   throw new Error('Unexpected synthetic request ' + method + ' ' + path)
 }
 `
@@ -226,10 +150,7 @@ globalThis.fetch = async (input, init) => {
 const syntheticDeploy = `const fixture = (resource, create, lookup) => Layer.succeed(resource.Provider, {
     list: () => Effect.succeed([]),
     read: () => Effect.succeed(undefined),
-    diff: ({fqn}) => Effect.succeed({action:process.env.FIXTURE_UPDATE === fqn?'update':'noop'}),
-    reconcile: ({news,fqn}) => process.env.FIXTURE_FAIL === fqn
-      ? Effect.die(new Error('simulated provider failure'))
-      : Effect.sync(() => create(news)),
+    reconcile: ({news}) => Effect.sync(() => create(news)),
     delete: () => Effect.die(new Error('unexpected deploy deletion')),
     lookup,
   })
@@ -238,7 +159,7 @@ const syntheticDeploy = `const fixture = (resource, create, lookup) => Layer.suc
     fixture(Cloudflare.Workers.Worker, news => ({
       workerName:news.name,workerId:'worker-id',accountId:target.accountId,url:'https://'+hostname,
     })),
-    fixture(Convex.Project, () => ({ projectId:27,teamId:42,name:'affect',prodDeploymentName:'proud-cat-456'})),
+    fixture(Convex.Project, news => ({ projectId:27,teamId:42,name:news.name,prodDeploymentName:'proud-cat-456'})),
     fixture(Convex.Deployment, news => ({
       projectId:news.project.projectId, type:news.type, previewName:news.name,
       name:target.production?'proud-cat-456':'friendly-panda-123',
@@ -248,7 +169,13 @@ const syntheticDeploy = `const fixture = (resource, create, lookup) => Layer.suc
   ]
 `
 
-const fixture = (overrides: FixtureFields = {}) => {
+const fixture = (overrides: FixtureFields = {}, repository = repo) => {
+  const closure = {
+    ...closed,
+    head: { repo: repository, sha },
+    base: { ...closed.base, repo: repository },
+  }
+
   const root = mkdtempSync(path.join(tmpdir(), 'affect-alchemy-'))
   instances.push(root)
 
@@ -265,13 +192,7 @@ const fixture = (overrides: FixtureFields = {}) => {
   mkdirSync(path.join(root, '.alchemy/profiles/default/state-stores'), { recursive: true })
   mkdirSync(path.join(root, 'scripts'))
 
-  for (const file of [
-    'alchemy-ci-apply.ts',
-    'alchemy-close.ts',
-    'alchemy-env.ts',
-    'alchemy-target.ts',
-    'app-env-schema.ts',
-  ]) {
+  for (const file of ['alchemy-env.ts', 'alchemy-target.ts', 'app-env-schema.ts']) {
     write(`scripts/${file}`, readFileSync(path.join(source, 'scripts', file), 'utf-8'))
   }
 
@@ -294,6 +215,12 @@ export const appEnv = {
   write('offline.ts', offline)
   write('alchemy.run.ts', "import './offline'\nexport { default } from './stack'")
   const stackSource = readFileSync(path.join(source, 'alchemy.run.ts'), 'utf-8')
+  const providers = 'const providers = Layer.mergeAll('
+
+  if (!String.includes(providers)(stackSource)) {
+    throw new Error('Cannot substitute the offline deployment providers.')
+  }
+
   write('.env', 'APP_PRODUCTION_CLOUDFLARE_EMAIL_TOKEN=unexpected\n')
   json('.alchemy/version-check.json', { checkedAt: Date.now() })
   json('.alchemy/profiles/default/state-stores/cloudflare.json', {
@@ -308,15 +235,15 @@ export const appEnv = {
   json('data.json', {
     accountId,
     stack,
+    legacyStack,
     app,
     deployment,
     worker,
-    live: closed,
-    workerPresent: true,
-    accessPresent: true,
-    backendPresent: true,
-    'pr-12': stageRows,
-    prod: { Project: project },
+    repository: repository.full_name,
+    live: closure,
+    accessPresent: false,
+    'pr-12': {},
+    prod: {},
     ...overrides,
   })
 
@@ -332,10 +259,7 @@ export const appEnv = {
       'stack.ts',
       close
         ? stackSource
-        : String.replace(
-            'const providers = Layer.mergeAll(',
-            `${syntheticDeploy}const providers = Layer.mergeAll(...simulated,`,
-          )(stackSource),
+        : String.replace(providers, `${syntheticDeploy}${providers}...simulated,`)(stackSource),
     )
     const production = mode === 'production'
     const stage = production ? 'prod' : 'pr-12'
@@ -343,12 +267,12 @@ export const appEnv = {
     json(
       'event.json',
       production
-        ? { repository: repo, ref, after: sha, deleted: false }
+        ? { repository, ref, after: sha, deleted: false }
         : {
-            repository: repo,
+            repository,
             action: close ? 'closed' : 'opened',
             number: 12,
-            pull_request: close ? closed : { ...closed, state: 'open', closed_at: null },
+            pull_request: close ? closure : { ...closure, state: 'open', closed_at: null },
           },
     )
 
@@ -385,7 +309,7 @@ export const appEnv = {
           GITHUB_EVENT_PATH: path.join(root, 'event.json'),
           GITHUB_SHA: sha,
           GITHUB_REF: ref,
-          GITHUB_REPOSITORY: repo.full_name,
+          GITHUB_REPOSITORY: repository.full_name,
           GITHUB_REPOSITORY_OWNER: 'test',
           GITHUB_REPOSITORY_ID: '105',
           ALCHEMY_STAGE: stage,
@@ -424,6 +348,24 @@ export const appEnv = {
   }
 }
 
+const withProduction = () => {
+  const test = fixture()
+  const result = test.run('production', productionEmail)
+  expect(result.status).toBe(0)
+
+  return test
+}
+
+const withPreview = () => {
+  const test = withProduction()
+  const result = test.run('preview')
+  expect(result.status).toBe(0)
+  // Worker upload and Convex provisioning are simulated. Use their native delete providers.
+  test.update({ workerPresent: true, backendPresent: true })
+
+  return test
+}
+
 describe('Alchemy native lifecycle', () => {
   afterEach(() => {
     for (const root of instances.splice(0)) {
@@ -431,69 +373,130 @@ describe('Alchemy native lifecycle', () => {
     }
   })
 
-  it.each([
-    {
-      next: 'preview',
-      deletesWorker: false,
-      resourceCount: 4,
-      rows: { Website: { status: 'updated' } },
-    },
-    { next: 'close', deletesWorker: true, resourceCount: 0, rows: {} },
-  ] as const)(
-    'resumes a native failed update of an owned Worker on $next',
-    ({ next, deletesWorker, resourceCount, rows }) => {
-      const test = fixture({
-        workerPresent: false,
-        accessPresent: false,
-        'pr-12': {},
-      })
-
-      expect(test.run('preview').status).toBe(0)
-      test.update({ workerPresent: true })
-
-      const result = test.run('preview', { FIXTURE_UPDATE: 'Website', FIXTURE_FAIL: 'Website' })
-      expect(result.status).toBe(1)
-      expect(test.data()['pr-12']).toMatchObject({
-        Website: {
-          status: 'updating',
-          attr: { workerId: 'worker-id' },
-          old: { attr: { workerId: 'worker-id' } },
+  it('protects production and routes the generated sender and delivery token only to Convex', () => {
+    const test = fixture()
+    const settings = { ...productionEmail, CLOUDFLARE_EMAIL_TOKEN: 'fixture-old' }
+    const first = test.run('production', settings)
+    expect(first.status).toBe(0)
+    const { prod } = test.data()
+    const protectedResource = { removalPolicy: 'protect' }
+    expect(prod).toMatchObject({
+      Project: { ...protectedResource, props: { name: project } },
+      Mail: {
+        ...protectedResource,
+        props: { name: 'mail.app.example.test', previewEnabled: false },
+        downstream: ['Backend'],
+      },
+      AuthSecret: protectedResource,
+      Backend: {
+        ...protectedResource,
+        props: {
+          type: 'prod',
+          env: {
+            EMAIL_FROM: 'auth@mail.app.example.test',
+            CLOUDFLARE_API_TOKEN: { __redacted__: 'fixture-delivery' },
+            APP_SERVICE: { __redacted__: 'fixture-service' },
+            SITE_URL: 'https://app.example.test',
+            TRUSTED_ORIGINS: 'https://app.example.test',
+          },
         },
-      })
-
-      const retry = test.run(next)
-
-      const stage = Schema.decodeUnknownSync(Schema.JsonObject)(test.data()['pr-12'])
-
-      expect({
-        status: retry.status,
-        deletesWorker: Array.some<string>(String.includes(workerDelete))(retry.requests),
-        resourceCount: Record.keys(stage).length,
-        rows: stage,
-      }).toMatchObject({ status: 0, deletesWorker, resourceCount, rows })
-    },
-    20_000,
-  )
-
-  it('closes the exact stage through native deletes', () => {
-    const test = fixture({
-      workerPresent: false,
-      accessPresent: false,
-      backendPresent: false,
-      'pr-12': {},
+      },
+      Website: {
+        ...protectedResource,
+        props: {
+          name: project,
+          workersDev: { enabled: false, previewsEnabled: false },
+          domain: { name: 'app.example.test' },
+          env: {
+            VITE_CONVEX_URL: 'https://test.convex.cloud',
+            VITE_CONVEX_SITE_URL: 'https://test.convex.site',
+          },
+        },
+      },
     })
+    const rows = Schema.decodeUnknownSync(Schema.JsonObject)(prod)
+    expect(Schema.encodeSync(Schema.fromJsonString(Schema.Unknown))(rows['Website'])).not.toMatch(
+      /fixture-delivery|fixture-old|EMAIL_FROM/u,
+    )
+    const repeat = test.run('production', settings)
+    expect([repeat.status, test.data()['prod']]).toStrictEqual([0, prod])
+    expect(repeat.output).not.toMatch(/fixture-service|fixture-delivery/u)
+  }, 20_000)
 
-    expect(test.run('preview').status).toBe(0)
-    expect(test.data()['pr-12']).toMatchObject({
-      PreviewAccess: { downstream: ['Website'] },
-      Backend: { downstream: ['Website'] },
-    })
-    test.update({ workerPresent: true, backendPresent: true, app: { ...app, destinations: null } })
+  it('uses the production project and requires Access before exposing the preview Worker', () => {
+    const test = withProduction()
+    const { prod } = test.data()
 
-    const result = test.run('close', {
+    const first = test.run('preview', {
       ...productionEmail,
+      PUBLIC_PREVIEW: 'TRUE',
       CLOUDFLARE_EMAIL_TOKEN: 'fixture-old',
     })
+
+    expect(first.status).toBe(0)
+    const preview = Schema.decodeUnknownSync(Schema.JsonObject)(test.data()['pr-12'])
+    expect(Array.sort(Record.keys(preview), String.Order)).toStrictEqual([
+      'AuthSecret',
+      'Backend',
+      'PreviewAccess',
+      'Website',
+    ])
+    expect(preview).toMatchObject({
+      Backend: {
+        removalPolicy: 'destroy',
+        downstream: ['Website'],
+        props: {
+          type: 'preview',
+          name: 'pr-12',
+          project: { projectId: 27 },
+          env: {
+            APP_SERVICE: { __redacted__: 'fixture-service' },
+            PREVIEW_EMAIL_DELIVERY_DISABLED: 'true',
+            EMAIL_FROM: '',
+            CLOUDFLARE_API_TOKEN: { __redacted__: '' },
+            SITE_URL: `https://${domain}`,
+            TRUSTED_ORIGINS: `https://${domain}`,
+          },
+        },
+      },
+      Website: {
+        props: {
+          name: worker,
+          workersDev: { enabled: true, previewsEnabled: false },
+          env: {
+            APP_SERVICE: { __redacted__: 'fixture-service' },
+            VITE_SITE_URL: `https://${domain}`,
+          },
+        },
+      },
+      PreviewAccess: {
+        props: {
+          domain,
+          policies: [{ decision: 'allow', include: [{ cloudflareAccountMember: accountId }] }],
+        },
+        downstream: ['Website'],
+      },
+    })
+    expect(test.data()['prod']).toStrictEqual(prod)
+  }, 20_000)
+
+  it('bypasses Access only on explicit opt-in and restores the private policy', () => {
+    const test = withPreview()
+    const { app: privateApp } = test.data()
+    expect(privateApp).toMatchObject({ domain, policies: [{ decision: 'allow' }] })
+    const bypass = test.run('preview', { PUBLIC_PREVIEW: 'true' })
+    expect(bypass.status).toBe(0)
+    expect(test.data()['app']).toMatchObject({
+      policies: [{ decision: 'bypass', include: [{ everyone: {} }] }],
+    })
+    const restore = test.run('preview')
+    expect([restore.status, test.data()['app']]).toStrictEqual([0, privateApp])
+  }, 30_000)
+
+  it('closes only the requested stage, deleting the Worker before Access and Convex', () => {
+    const test = withPreview()
+    const { prod } = test.data()
+    const result = test.run('close', { ...productionEmail, CLOUDFLARE_EMAIL_TOKEN: 'fixture-old' })
 
     const position = (operation: string) =>
       Option.getOrThrow(Array.findFirstIndex(result.requests, String.startsWith(operation)))
@@ -501,7 +504,83 @@ describe('Alchemy native lifecycle', () => {
     expect(result.status).toBe(0)
     expect(position(accessDelete)).toBeGreaterThan(position(workerDelete))
     expect(position(convexDelete)).toBeGreaterThan(position(workerDelete))
+    expect(test.data()).toMatchObject({
+      prod,
+      workerPresent: false,
+      accessPresent: false,
+      backendPresent: false,
+    })
+    expect(test.data()['pr-12']).toStrictEqual({})
+  }, 30_000)
+
+  it('preserves Access and Convex when Worker deletion fails and retries on close', () => {
+    const test = withPreview()
+    test.update({ denyWorker: true })
+    const result = test.run()
+    expect(result.status).toBe(1)
+    expect(result.requests).toContainEqual(expect.stringContaining(workerDelete))
+    expect(result.requests).not.toContainEqual(
+      expect.stringMatching(/DELETE \/access\/apps|POST \/v1\/deployments/u),
+    )
+    expect(test.data()).toMatchObject({
+      workerPresent: true,
+      accessPresent: true,
+      backendPresent: true,
+      'pr-12': {
+        Website: { status: 'deleting' },
+        PreviewAccess: { attr: { applicationId: appId } },
+      },
+    })
+    test.update({ denyWorker: false })
+    const retry = test.run()
+    expect([retry.status, test.data()['pr-12']]).toStrictEqual([0, {}])
+  }, 30_000)
+
+  it('leaves Access behind when the native provider swallows a 403 after Worker deletion', () => {
+    const test = withPreview()
+    test.update({ denyAccess: true })
+    const result = test.run()
+    expect(result.status).toBe(0)
+    expect(result.requests).toContain(accessDelete)
+    expect(test.data()).toMatchObject({
+      workerPresent: false,
+      accessPresent: true,
+      backendPresent: false,
+    })
+    expect(test.data()['pr-12']).toStrictEqual({})
+  }, 30_000)
+
+  it('refuses to adopt an existing Access app for the same preview hostname', () => {
+    const test = withProduction()
+    test.update({ accessPresent: true })
+    const result = test.run('preview')
+    expect([result.status, result.changes]).toStrictEqual([1, []])
+    expect(result.output).toContain("Cannot adopt resource 'PreviewAccess'")
   }, 20_000)
+
+  it('requires the production project reference before any preview writes', () => {
+    const result = fixture().run('preview')
+    expect([result.status, result.changes]).toStrictEqual([1, []])
+    expect(result.requests).toContain(`GET /state/stacks/${stack}/stages/prod/resources/Project`)
+    expect(result.output).toContain('InvalidReferenceError')
+  }, 20_000)
+
+  it.each([
+    { mode: 'production', legacy: 'pr-99' },
+    { mode: 'preview', legacy: 'prod' },
+    { mode: 'close', legacy: 'pr-99' },
+  ] as const)(
+    'blocks $mode for another legacy stage even after a repository rename',
+    ({ mode, legacy }) => {
+      const test = fixture({ legacyStages: [legacy] }, { ...repo, full_name: 'test/renamed' })
+      const result = test.run(mode, productionEmail)
+      expect(result.status).toBe(1)
+      expect(result.requests).toContain(`GET /state/stacks/${legacyStack}/stages`)
+      expect(result.output).toContain('Legacy Affect deployment state exists')
+      expect(result.changes).toStrictEqual([])
+    },
+    20_000,
+  )
 
   it.each([
     { mode: 'production', command: ['destroy'] },
@@ -518,69 +597,31 @@ describe('Alchemy native lifecycle', () => {
   )
 
   it.each([
-    { mode: 'preview', next: 'preview', resourcesLeft: 4, deletesAccess: false },
-    { mode: 'preview', next: 'close', resourcesLeft: 0, deletesAccess: true },
-    { mode: 'production', next: 'production', resourcesLeft: 5, deletesAccess: false },
-  ] as const)(
-    'handles a failed first Worker build on $next when the Worker is absent',
-    ({ mode, next, resourcesLeft, deletesAccess }) => {
-      const production = mode === 'production'
-      const stage = production ? 'prod' : 'pr-12'
+    { mode: 'production', input: { GITHUB_REF: 'refs/heads/feature' } },
+    { mode: 'production', input: { GITHUB_SHA: String.repeat(40)('b') } },
+    { mode: 'preview', input: { ALCHEMY_STAGE: 'pr-13' } },
+    { mode: 'preview', input: { GITHUB_REF: 'refs/pull/13/merge' } },
+    { mode: 'close', input: { GITHUB_REF: 'refs/pull/12/merge' } },
+    { mode: 'close', input: { GITHUB_REPOSITORY_ID: '106' } },
+  ] as const)('rejects a mismatched $mode event or stage before reads %#', ({ mode, input }) => {
+    const result = fixture().run(mode, { ...productionEmail, ...input }, true)
+    expect([result.status, result.requests]).toStrictEqual([1, []])
+    expect(result.output).toContain('Expected an authorized GitHub Actions event')
+  })
 
-      const test = fixture({
-        workerPresent: false,
-        accessPresent: false,
-        'pr-12': {},
-        ...(production && { worker: 'affect', prod: {} }),
-      })
-
-      const settings = production ? productionEmail : {}
-
-      const first = test.run(mode, { ...settings, FIXTURE_FAIL: 'Website' })
-
-      expect(first.status).toBe(1)
-      expect(first.output).toContain('simulated provider failure')
-      expect(test.data()[stage]).toMatchObject({ Website: { status: 'creating' } })
-
-      const retry = test.run(next, settings)
-
-      const rows = Schema.decodeUnknownSync(Schema.JsonObject)(test.data()[stage])
-      expect({
-        status: retry.status,
-        resourcesLeft: Record.keys(rows).length,
-        deletesAccess: Array.some<string>(String.includes(accessDelete))(retry.requests),
-        deletesWorker: Array.some<string>(String.includes(workerDelete))(retry.requests),
-        finished: Schema.is(Schema.Struct({ status: Schema.Literal('created') }))(rows['Website']),
-      }).toStrictEqual({
-        status: 0,
-        resourcesLeft,
-        deletesAccess,
-        deletesWorker: false,
-        finished: next !== 'close',
-      })
-      expect(retry.output).not.toMatch(/fixture-service|fixture-delivery/u)
+  it.each([
+    { ...repo, private: false },
+    { ...repo, fork: true },
+  ])(
+    'keeps public repositories and forks on checks only %#',
+    (repository) => {
+      for (const mode of ['production', 'preview', 'close'] as const) {
+        const result = fixture({}, repository).run(mode, productionEmail, true)
+        expect([result.status, result.requests]).toStrictEqual([1, []])
+        expect(result.output).toContain('Expected an authorized GitHub Actions event')
+      }
     },
-    30_000,
-  )
-
-  it.each(['preview', 'close'] as const)(
-    'stops before writes on %s when the Worker exists without a completed checkpoint',
-    (next) => {
-      const test = fixture({
-        workerPresent: false,
-        accessPresent: false,
-        'pr-12': {},
-      })
-
-      expect(test.run('preview', { FIXTURE_FAIL: 'Website' }).status).toBe(1)
-      test.update({ workerPresent: true })
-
-      const retry = test.run(next)
-
-      expect([retry.status, retry.changes]).toStrictEqual([1, []])
-      expect(retry.output).toContain('repair the state manually')
-    },
-    30_000,
+    20_000,
   )
 
   it.each(['preview', 'close'] as const)(
@@ -622,196 +663,6 @@ describe('Alchemy native lifecycle', () => {
       expect(result.requests).toStrictEqual(['GET /repos/test/affect/pulls/12'])
     }
   }, 30_000)
-
-  it.each([{ denyWorker: true }, { keepWorker: true }])(
-    'keeps Access and Backend if the Worker delete fails or remains unconfirmed %#',
-    (failure) => {
-      const test = fixture(failure)
-      const result = test.run()
-      expect(result.status).toBe(1)
-      expect(result.requests).toContainEqual(expect.stringContaining(workerDelete))
-      expect(result.requests).not.toContainEqual(
-        expect.stringMatching(/DELETE \/access\/apps|POST \/v1\/deployments/u),
-      )
-      expect(test.data()['pr-12']).toMatchObject({
-        Website: { status: 'deleting' },
-        PreviewAccess: access,
-      })
-      test.update({ keepWorker: false, denyWorker: false })
-      const retry = test.run()
-      expect([retry.status, Array.contains(accessDelete)(retry.requests)]).toStrictEqual([0, true])
-    },
-    30_000,
-  )
-
-  it('keeps failed Access and Convex IDs for an independent native retry', () => {
-    const test = fixture({
-      denyAccess: true,
-      denyConvex: true,
-      live: { ...closed, base: { ...closed.base, sha: String.repeat(40)('b') } },
-    })
-
-    const result = test.run()
-    expect([
-      result.status,
-      Array.contains(accessDelete)(result.requests),
-      Array.contains(convexDelete)(result.requests),
-    ]).toStrictEqual([1, true, true])
-    expect(test.data()['pr-12']).toMatchObject({
-      PreviewAccess: { status: 'deleting', attr: { applicationId: app.id } },
-      Backend: { status: 'deleting', attr: { name: deployment.name } },
-    })
-    test.update({ denyAccess: false, denyConvex: false })
-    const retry = test.run()
-    expect([
-      retry.status,
-      Array.contains(accessDelete)(retry.requests),
-      Array.contains(convexDelete)(retry.requests),
-    ]).toStrictEqual([0, true, true])
-    expect(retry.requests).not.toContainEqual(expect.stringContaining(workerDelete))
-    expect([test.data()['pr-12'], test.data()['prod']]).toStrictEqual([{}, { Project: project }])
-  }, 30_000)
-
-  it('directs a preview without a recorded project to the production deployment', () => {
-    const result = fixture({ prod: {}, workerPresent: false, 'pr-12': {} }).run('preview')
-    expect([result.status, result.changes]).toStrictEqual([1, []])
-    expect(result.output).toContain('Check the production deployment on main')
-  }, 20_000)
-
-  it('requires manual reconciliation of a pending replacement before close', () => {
-    const result = fixture({ pending: [{ ...backend, status: 'replaced' }] }).run()
-    expect([result.status, result.changes]).toStrictEqual([1, []])
-    expect(result.output).toContain('pending replacement. Reconcile the old and new resource IDs')
-    expect(result.output).not.toContain(deployment.name)
-  }, 20_000)
-
-  it('blocks close when the live Worker has no Website entry in state', () => {
-    const result = fixture({
-      'pr-12': { PreviewAccess: access, Backend: backend, AuthSecret: secret },
-    }).run()
-
-    expect([result.status, result.changes]).toStrictEqual([1, []])
-    expect(result.output).toContain('Verify its ID and ownership tags against Alchemy state')
-    expect(result.output).not.toContain('worker-id')
-  }, 20_000)
-
-  it.each([
-    { 'pr-12': { ...stageRows, PreviewProject: project } },
-    { 'pr-12': { ...stageRows, Unexpected: { kind: 'action', status: 'ran' } } },
-    { 'pr-12': { ...stageRows, Website: null } },
-    {
-      'pr-12': {
-        ...stageRows,
-        PreviewAccess: { ...access, status: 'updating', adopting: true, old: access },
-      },
-    },
-    {
-      'pr-12': {
-        ...stageRows,
-        Website: {
-          ...website,
-          status: 'updating',
-          old: { ...website, attr: { ...website.attr, workerId: 'unrelated' } },
-        },
-      },
-    },
-    {
-      'pr-12': {
-        ...stageRows,
-        Website: {
-          ...website,
-          status: 'updating',
-          old: { ...website, props: { name: worker, namespace: 'foreign' } },
-        },
-      },
-    },
-    {
-      'pr-12': {
-        ...stageRows,
-        Website: { ...website, attr: { ...website.attr, workerName: 'affect' } },
-      },
-    },
-    { 'pr-12': { ...stageRows, Backend: { ...backend, removalPolicy: 'retain' } } },
-    { deployment: { ...deployment, deploymentType: 'prod' } },
-    { deployment: { ...deployment, projectId: 28 } },
-    { deployment: { ...deployment, reference: 'preview/pr-13' } },
-    {
-      'pr-12': {
-        ...stageRows,
-        Website: { ...website, attr: { ...website.attr, workerId: 'unrelated' } },
-      },
-    },
-    { app: { ...app, destinations: [{ type: 'public', uri: 'unrelated.example.test' }] } },
-    { app: { ...app, domain: 'unrelated.example.test' } },
-  ])(
-    'refuses unknown or unsafe ownership before any delete %#',
-    (settings) => {
-      const result = fixture(settings).run()
-      expect(result.status).toBe(1)
-      expect(result.output).toContain('unowned Alchemy state')
-      expect(result.changes).toStrictEqual([])
-    },
-    20_000,
-  )
-
-  it.each([{}, { workerPresent: false, 'pr-12': {} }])(
-    'blocks a reopen during the identity check before the first deletion checkpoint %#',
-    (settings) => {
-      const result = fixture({ ...settings, reopen: true }).run()
-      expect(result.status).toBe(1)
-      expect(result.output).toContain('no longer matches this closure')
-      expect(result.requests).toContain('GET /workers/scripts/affect-org-state/settings')
-      expect(result.changes).toStrictEqual([])
-    },
-    20_000,
-  )
-
-  it.each([
-    {
-      'pr-12': {
-        ...stageRows,
-        Website: { ...website, props: { name: worker, namespace: 'foreign' } },
-      },
-    },
-    { 'pr-12': { ...stageRows, PreviewAccess: { ...access, props: { type: 'warp' } } } },
-    { accessPresent: false },
-    { foreign: true },
-  ])(
-    'stops when preview identity drift would trigger replacement or adoption %#',
-    (settings) => {
-      const result = fixture(settings).run('preview')
-      expect([result.status, result.changes]).toStrictEqual([1, []])
-    },
-    20_000,
-  )
-
-  it('refuses foreign preview state before apply', () => {
-    const foreign = fixture({ 'pr-12': { ...stageRows, PreviewProject: project } }).run('preview')
-    expect([
-      foreign.status,
-      String.includes('unowned Alchemy state')(foreign.output),
-      foreign.changes,
-    ]).toStrictEqual([1, true, []])
-
-    const retained = fixture({
-      'pr-12': { ...stageRows, Backend: { ...backend, removalPolicy: 'retain' } },
-    }).run('preview')
-
-    expect(retained.status).toBe(1)
-    expect(retained.changes).toStrictEqual([])
-  }, 30_000)
-
-  it('rejects unknown production rows before changes', () => {
-    const result = fixture({
-      worker: 'affect',
-      workerPresent: false,
-      prod: { Project: project, Unknown: backend },
-    }).run('production', productionEmail)
-
-    expect(result.status).toBe(1)
-    expect(result.output).toContain('unowned Alchemy state')
-    expect(result.changes).toStrictEqual([])
-  }, 20_000)
 
   it('rejects missing production inputs before the first network read', () => {
     const result = fixture().run('production')
@@ -887,166 +738,4 @@ describe('Alchemy native lifecycle', () => {
     expect([stale.status, stale.requests]).toStrictEqual([1, []])
     expect(stale.output).toContain('Unexpected application secret')
   }, 20_000)
-
-  it('refuses to retarget Email Sending after the recorded subdomain is replaced', () => {
-    const test = fixture({ worker: 'affect', workerPresent: false, prod: {} })
-    const first = test.run('production', productionEmail)
-    expect(first.status).toBe(0)
-
-    const prod = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.JsonObject))(
-      test.data()['prod'],
-    )
-
-    const mail = prod['Mail']
-
-    test.update({
-      foreignMail: true,
-      prod: { ...prod, Mail: { ...mail, status: 'updating', old: mail ?? {} } },
-    })
-
-    const retry = test.run('production', productionEmail)
-    expect([retry.status, retry.changes]).toStrictEqual([1, []])
-    expect(retry.requests).toContainEqual(
-      expect.stringContaining('/email/sending/subdomains/mail-id'),
-    )
-    expect(retry.output).toContain('unowned Alchemy state')
-    expect(retry.output).not.toContain('foreign-mail-id')
-  }, 20_000)
-
-  it.each([
-    [401, 'Check the account and token permissions.'],
-    [403, 'Check the account and token permissions.'],
-    [429, 'Rerun the same job after the provider recovers.'],
-    [503, 'Rerun the same job after the provider recovers.'],
-  ] as const)(
-    'reports verification HTTP %i without writes or response details',
-    (mailStatus, hint) => {
-      const test = fixture({ worker: 'affect', workerPresent: false, prod: {} })
-
-      expect(test.run('production', productionEmail).status).toBe(0)
-      test.update({ mailStatus })
-
-      const retry = test.run('production', productionEmail)
-
-      expect([retry.status, retry.changes]).toStrictEqual([1, []])
-      expect(retry.output).toContain(`HTTP ${mailStatus}`)
-      expect(retry.output).toContain(hint)
-      expect(retry.output).not.toMatch(/fixture-private-response|unowned Alchemy state/u)
-    },
-    20_000,
-  )
-
-  it('protects all production resources and persists protection even on an unchanged plan', () => {
-    const test = fixture({ worker: 'affect', workerPresent: false, prod: {} })
-    const settings = { ...productionEmail, CLOUDFLARE_EMAIL_TOKEN: 'fixture-old' }
-    const first = test.run('production', settings)
-    expect(first.status).toBe(0)
-    const { prod } = test.data()
-    const expected = { removalPolicy: 'protect' }
-    expect(prod).toMatchObject({
-      Project: expected,
-      Backend: {
-        ...expected,
-        props: { env: { CLOUDFLARE_API_TOKEN: { __redacted__: 'fixture-delivery' } } },
-      },
-      AuthSecret: expected,
-      Website: expected,
-      Mail: expected,
-    })
-
-    const rows = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.JsonObject))(prod)
-
-    expect(Schema.encodeSync(Schema.fromJsonString(Schema.Unknown))(rows['Website'])).not.toMatch(
-      /fixture-delivery|fixture-old/u,
-    )
-    test.update({ prod: { ...rows, Project: { ...rows['Project'], removalPolicy: 'retain' } } })
-    const second = test.run('production', settings)
-    expect([second.status, test.data()['prod']]).toStrictEqual([0, prod])
-
-    test.update({ production: { name: 'another-app-123', lastDeployTime: 123 } })
-    const moved = test.run('production', settings)
-    expect([moved.status, moved.changes, test.data()['prod'], moved.output]).toStrictEqual([
-      1,
-      [],
-      prod,
-      expect.stringContaining('Compare the current default with the deployment recorded'),
-    ])
-  }, 30_000)
-
-  it.each(['bypass', 'allow'])(
-    'repairs an external %s for everyone on an unchanged private preview without repeat Access writes',
-    (decision) => {
-      const test = fixture({ workerPresent: false, accessPresent: false, 'pr-12': {} })
-      expect(test.run('preview').status).toBe(0)
-      const original = Schema.decodeUnknownSync(Schema.JsonObject)(test.data()['app'])
-      expect(original).toMatchObject({ policies: [{ decision: 'allow' }] })
-      test.update({
-        app: { ...original, policies: [{ decision, include: [{ everyone: {} }] }] },
-      })
-
-      const accessWrites = Array.filter<string>(String.includes('/access/apps'))
-      const repair = test.run('preview')
-      expect([repair.status, accessWrites(repair.changes), test.data()['app']]).toStrictEqual([
-        0,
-        [`PUT /access/apps/${appId}`],
-        original,
-      ])
-
-      const repeat = test.run('preview')
-      expect([repeat.status, accessWrites(repeat.changes)]).toStrictEqual([0, []])
-    },
-    20_000,
-  )
-
-  it('deploys one named preview in the recorded project and restores private Access', () => {
-    const test = fixture({ workerPresent: false, accessPresent: false, 'pr-12': {} })
-
-    const first = test.run('preview', {
-      ...productionEmail,
-      PUBLIC_PREVIEW: 'TRUE',
-      CLOUDFLARE_EMAIL_TOKEN: 'fixture-old',
-    })
-
-    expect(first.status).toBe(0)
-    const privatePolicy = [{ decision: 'allow', include: [{ cloudflareAccountMember: accountId }] }]
-    expect(test.data()['pr-12']).toMatchObject({
-      Backend: {
-        removalPolicy: 'destroy',
-        props: {
-          type: 'preview',
-          name: 'pr-12',
-          project: { projectId: 27 },
-          env: {
-            APP_SERVICE: { __redacted__: 'fixture-service' },
-            PREVIEW_EMAIL_DELIVERY_DISABLED: 'true',
-            EMAIL_FROM: '',
-            CLOUDFLARE_API_TOKEN: { __redacted__: '' },
-          },
-        },
-      },
-      Website: { props: { env: { APP_SERVICE: { __redacted__: 'fixture-service' } } } },
-      PreviewAccess: { props: { policies: privatePolicy }, downstream: ['Website'] },
-    })
-    expect(
-      Array.sort(
-        Record.keys(Schema.decodeUnknownSync(Schema.JsonObject)(test.data()['pr-12'])),
-        String.Order,
-      ),
-    ).toStrictEqual(['AuthSecret', 'Backend', 'PreviewAccess', 'Website'])
-
-    for (const settings of [{ PUBLIC_PREVIEW: 'false' }, {}]) {
-      const bypass = test.run('preview', { PUBLIC_PREVIEW: 'true' })
-      expect({ status: bypass.status, app: test.data()['app'] }).toMatchObject({
-        status: 0,
-        app: { policies: [{ decision: 'bypass', include: [{ everyone: {} }] }] },
-      })
-
-      const restore = test.run('preview', settings)
-      expect({ status: restore.status, ...test.data() }).toMatchObject({
-        status: 0,
-        app: { policies: [{ decision: 'allow' }] },
-        prod: { Project: project },
-      })
-    }
-  }, 30_000)
 })

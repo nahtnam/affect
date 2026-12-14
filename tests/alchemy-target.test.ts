@@ -5,18 +5,18 @@ import {
   checkedRequest,
   findActiveZoneId,
   previewHostname,
-  workerIngressIssue,
 } from '../scripts/alchemy-target'
 
 const prodAccount = String.repeat(32)('1')
 const zoneId = String.repeat(32)('3')
 
-const project = 'affect'
+const slug = 'affect'
+const project = 'affect-rh0'
 const stage = 'pr-123'
 const domain = 'app.example.test'
 
 const production = {
-  GITHUB_REPOSITORY: `example-org/${project}`,
+  GITHUB_REPOSITORY: `example-org/${slug}`,
   GITHUB_REPOSITORY_ID: '612',
   GITHUB_REPOSITORY_OWNER: 'example-org',
   ALCHEMY_STAGE: 'prod',
@@ -37,6 +37,7 @@ describe(actionsTarget, () => {
       production: true,
       repository: production.GITHUB_REPOSITORY,
       repositoryId: '612',
+      project,
       worker: project,
       hostname: domain,
       mailDomain: `mail.${domain}`,
@@ -54,14 +55,93 @@ describe(actionsTarget, () => {
     const repository = 'Example-Org/Transit-Desk'
     expect(target({ ...production, GITHUB_REPOSITORY: repository })).toMatchObject({
       repository,
-      project: 'transit-desk',
-      worker: 'transit-desk',
+      project: 'transit-desk-rh0',
+      worker: 'transit-desk-rh0',
     })
-    expect(target({ ...preview, GITHUB_REPOSITORY: repository }).worker).toBe('transit-desk-pr-123')
+    expect(target({ ...preview, GITHUB_REPOSITORY: repository })).toMatchObject({
+      project: 'transit-desk-rh0',
+      worker: 'transit-desk-rh0-pr-123',
+    })
+  })
+
+  it.each(['example-org', 'another-org'])('isolates a new repository at %s/affect', (owner) => {
+    const identity = {
+      GITHUB_REPOSITORY: `${owner}/affect`,
+      GITHUB_REPOSITORY_OWNER: owner,
+      GITHUB_REPOSITORY_ID: '613',
+    }
+
+    expect(target({ ...production, ...identity })).toMatchObject({
+      project: 'affect-rh1',
+      worker: 'affect-rh1',
+      hostname: domain,
+      mailDomain: `mail.${domain}`,
+    })
+    expect(target({ ...preview, ...identity })).toMatchObject({
+      project: 'affect-rh1',
+      worker: 'affect-rh1-pr-123',
+    })
+  })
+
+  it('reuses the project across owners and PRs while separating each Worker', () => {
+    const transferred = {
+      ...preview,
+      GITHUB_REPOSITORY: 'another-org/affect',
+      GITHUB_REPOSITORY_OWNER: 'another-org',
+      ALCHEMY_STAGE: 'pr-124',
+    }
+
+    expect(target(transferred)).toMatchObject({ project, worker: `${project}-pr-124` })
+    expect(target(preview)).toMatchObject({ project, worker: `${project}-pr-123` })
+  })
+
+  it('preserves the full ID and PR number at the longest accepted inputs', () => {
+    const longest = String.repeat(40)('a')
+
+    const env = {
+      ...preview,
+      GITHUB_REPOSITORY: `example-org/${longest}`,
+      GITHUB_REPOSITORY_ID: '9007199254740991',
+      ALCHEMY_STAGE: 'pr-999999999',
+    }
+
+    const name = `${String.repeat(27)('a')}-r2gosa7pa2gv`
+    const planned = target(env)
+
+    expect(planned).toMatchObject({
+      project: name,
+      worker: `${name}-pr-999999999`,
+    })
+    expect(planned.project).toHaveLength(40)
+    expect(planned.worker.length).toBeLessThanOrEqual(54)
+    expect(target({ ...env, ALCHEMY_STAGE: 'prod' })).toMatchObject({ project: name, worker: name })
+  })
+
+  it('keeps numeric repository IDs and PR-like repository slugs distinct from preview names', () => {
+    const shop = { ...production, GITHUB_REPOSITORY: 'example-org/shop-pr-12' }
+    expect(target(shop).worker).toBe('shop-pr-12-rh0')
+    expect(target({ ...shop, ALCHEMY_STAGE: 'pr-12' }).worker).toBe('shop-pr-12-rh0-pr-12')
+
+    const other = { ...production, GITHUB_REPOSITORY: 'example-org/affect-rh0-pr' }
+    expect(target({ ...other, GITHUB_REPOSITORY_ID: '1371' }).worker).toBe('affect-rh0-pr-r123')
+    expect(target(preview).worker).toBe('affect-rh0-pr-123')
+  })
+
+  it('gives an app named like the state store a separate Worker', () => {
+    const repository = 'example-org/affect-org-state'
+    expect(target({ ...production, GITHUB_REPOSITORY: repository }).worker).toBe(
+      'affect-org-state-rh0',
+    )
+  })
+
+  it('trims a hyphen at the slug cutoff without changing the ID', () => {
+    const prefix = String.repeat(35)('a')
+    const repository = `example-org/${prefix}-test`
+    expect(target({ ...production, GITHUB_REPOSITORY: repository }).worker).toBe(`${prefix}-rh0`)
   })
 
   it('matches the canonical GitHub repository casing in the checked event', () => {
-    const repository = `Example-Org/${String.toUpperCase(project)}`
+    const repository = `Example-Org/${String.toUpperCase(slug)}`
 
     const env = {
       ...production,
@@ -104,9 +184,12 @@ describe(actionsTarget, () => {
     { GITHUB_REPOSITORY: 'other/affect' },
     { GITHUB_REPOSITORY: 'example-org/affect/extra' },
     { GITHUB_REPOSITORY: 'example-org/invalid_slug' },
-    { GITHUB_REPOSITORY: 'example-org/Affect-PR-12' },
     { GITHUB_REPOSITORY: `example-org/${String.repeat(41)('a')}` },
     { GITHUB_REPOSITORY_ID: '' },
+    { GITHUB_REPOSITORY_ID: '0' },
+    { GITHUB_REPOSITORY_ID: '-1' },
+    { GITHUB_REPOSITORY_ID: '0612' },
+    { GITHUB_REPOSITORY_ID: '1.5' },
     { GITHUB_REPOSITORY_ID: '9007199254740992' },
     { ALCHEMY_CLOUDFLARE_ACCOUNT_ID: 'invalid' },
     { ALCHEMY_STAGE: 'pr-0' },
@@ -117,6 +200,7 @@ describe(actionsTarget, () => {
   it('isolates a PR stage and Access policy in the shared account and team', () => {
     expect(target(preview, domain)).toMatchObject({
       production: false,
+      project,
       worker: `${project}-${stage}`,
       previewAccess: { kind: 'cloudflare' },
     })
@@ -241,55 +325,5 @@ describe(previewHostname, () => {
         response: { status: 200, body: { success: true, result: { subdomain } } },
       }),
     ).toThrow('workers.dev namespace')
-  })
-})
-
-describe(workerIngressIssue, () => {
-  const flags = { enabled: false, previews_enabled: false }
-  const prodTarget = { production: true, hostname: domain }
-  const pullTarget = { production: false, hostname: `${project}-${stage}.account.workers.dev` }
-
-  it('accepts existing intended routes', () => {
-    expect(
-      workerIngressIssue({
-        target: prodTarget,
-        workersDev: flags,
-        domains: [{ hostname: domain }],
-      }),
-    ).toBeNull()
-    expect(
-      workerIngressIssue({
-        target: pullTarget,
-        workersDev: { ...flags, enabled: true },
-        domains: [],
-      }),
-    ).toBeNull()
-  })
-
-  it('refuses to change a Worker hostname', () => {
-    expect(
-      workerIngressIssue({
-        target: prodTarget,
-        workersDev: flags,
-        domains: [{ hostname: 'old.example.test' }],
-      }),
-    ).toContain('Retire the existing production hostname')
-    expect(
-      workerIngressIssue({
-        target: prodTarget,
-        workersDev: { ...flags, enabled: true },
-        domains: [],
-      }),
-    ).toContain('Retire the existing production hostname')
-  })
-
-  it('rejects alternate version URLs for Access-protected previews', () => {
-    expect(
-      workerIngressIssue({
-        target: pullTarget,
-        workersDev: { ...flags, previews_enabled: true },
-        domains: [],
-      }),
-    ).toContain('Disable existing alternate preview URLs')
   })
 })
