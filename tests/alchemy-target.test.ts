@@ -83,6 +83,34 @@ describe(actionsTarget, () => {
     })
   })
 
+  it.each([
+    ['Shop_Web', 'shop-web'],
+    ['shop.web', 'shop-web'],
+    ['2026--demo', 'app-2026-demo'],
+    ['.github', 'github'],
+    ['___', 'app'],
+  ])('derives a provider-safe name from %s and keeps the exact repository path', (name, prefix) => {
+    const repository = `Example-Org/${name}`
+    expect(target({ ...preview, GITHUB_REPOSITORY: repository })).toMatchObject({
+      repository,
+      project: `${prefix}-rh0`,
+      worker: `${prefix}-rh0-pr-123`,
+    })
+  })
+
+  it('uses the immutable ID when two GitHub names normalize identically', () => {
+    expect(target({ ...production, GITHUB_REPOSITORY: 'example-org/Shop_Web' }).worker).toBe(
+      'shop-web-rh0',
+    )
+    expect(
+      target({
+        ...production,
+        GITHUB_REPOSITORY: 'example-org/shop.web',
+        GITHUB_REPOSITORY_ID: '613',
+      }).worker,
+    ).toBe('shop-web-rh1')
+  })
+
   it('reuses the project across owners and PRs while separating each Worker', () => {
     const transferred = {
       ...preview,
@@ -96,7 +124,7 @@ describe(actionsTarget, () => {
   })
 
   it('preserves the full ID and PR number at the longest accepted inputs', () => {
-    const longest = String.repeat(40)('a')
+    const longest = String.repeat(100)('a')
 
     const env = {
       ...preview,
@@ -141,7 +169,7 @@ describe(actionsTarget, () => {
   })
 
   it('matches the canonical GitHub repository casing in the checked event', () => {
-    const repository = `Example-Org/${String.toUpperCase(slug)}`
+    const repository = 'Example-Org/Affect_Web'
 
     const env = {
       ...production,
@@ -169,7 +197,7 @@ describe(actionsTarget, () => {
       },
     })
 
-    expect(planned).toMatchObject({ repository, project })
+    expect(planned).toMatchObject({ repository, project: 'affect-web-rh0' })
     expect(
       checkedRequest({
         target: planned,
@@ -183,8 +211,13 @@ describe(actionsTarget, () => {
   it.each([
     { GITHUB_REPOSITORY: 'other/affect' },
     { GITHUB_REPOSITORY: 'example-org/affect/extra' },
-    { GITHUB_REPOSITORY: 'example-org/invalid_slug' },
-    { GITHUB_REPOSITORY: `example-org/${String.repeat(41)('a')}` },
+    { GITHUB_REPOSITORY: 'example-org/.' },
+    { GITHUB_REPOSITORY: 'example-org/..' },
+    { GITHUB_REPOSITORY: 'example-org/%2e%2e' },
+    { GITHUB_REPOSITORY: 'example-org/shop?path' },
+    { GITHUB_REPOSITORY: 'example-org/K' },
+    { GITHUB_REPOSITORY: 'bad-owner/affect', GITHUB_REPOSITORY_OWNER: 'another-owner' },
+    { GITHUB_REPOSITORY: `example-org/${String.repeat(101)('a')}` },
     { GITHUB_REPOSITORY_ID: '' },
     { GITHUB_REPOSITORY_ID: '0' },
     { GITHUB_REPOSITORY_ID: '-1' },

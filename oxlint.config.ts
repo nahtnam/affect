@@ -40,7 +40,7 @@ export default defineConfig({
   overrides: [
     {
       // The deployment fixtures exercise native commands and parse workflow YAML with Bun.
-      files: ['tests/alchemy-ci-apply.test.ts', 'tests/alchemy-workflow.test.ts'],
+      files: ['tests/alchemy-lifecycle.test.ts', 'tests/alchemy-workflow.test.ts'],
       rules: {
         'effecttsgo/node-builtin-import': 'off',
       },

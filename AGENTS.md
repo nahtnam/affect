@@ -143,7 +143,6 @@ Group pages under the appropriate pathless layout (`_with-user`, `_with-admin`, 
 
 Run `mise trust mise.toml`, `mise install`, and `bun install --frozen-lockfile`. Start with
 `bun run dev` and open the printed URL. Optionally run `bun run local:seed` for demo data.
-Use `bun run local:code` and the
-same-origin browser fetch in README.md to sign in as `demo@example.test` and visit `/app`.
+Open `/sign-in` and enter the code printed by `bun run local:code` for `demo@example.test`.
 `bun run local:stop` preserves this checkout’s data. `bun run local:reset` clears it.
 Use `mise exec -- bun …` if Mise is not activated in the current shell.

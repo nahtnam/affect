@@ -114,10 +114,27 @@ const readApi = (origin: string, accessToken: string) =>
         HttpClientRequest.get(`${origin}/${path}`).pipe(HttpClientRequest.bearerToken(accessToken)),
       )
 
-      return {
-        status: response.status,
-        body: response.status === 200 ? yield* response.json : null,
+      const { status } = response
+
+      if (status !== 200) {
+        const failure = `Could not verify the deployment target with ${new URL(origin).hostname} (HTTP ${status}).`
+
+        if (status === 401 || status === 403) {
+          return yield* Effect.die(
+            new Error(`${failure} Check the configured token's permissions and rate limits.`),
+          )
+        }
+
+        if (status === 429 || status >= 500) {
+          return yield* Effect.die(
+            new Error(`${failure} Rerun the same job when the service recovers.`),
+          )
+        }
+
+        return yield* Effect.die(new Error(failure))
       }
+
+      return { status, body: yield* response.json }
     },
     Effect.timeout('10 seconds'),
     Effect.catch(() =>
@@ -181,7 +198,7 @@ const { stackName, legacyStack, domain, hostname } = await Effect.runPromise(
     if (request.close && github !== undefined) {
       const live = yield* readApi('https://api.github.com', github)(request.path)
 
-      if (live.status !== 200 || !request.current(live.body)) {
+      if (!request.current(live.body)) {
         throw new Error('The pull request no longer matches this closure.')
       }
     }
@@ -195,7 +212,7 @@ const { stackName, legacyStack, domain, hostname } = await Effect.runPromise(
       }),
     )(team.body)
 
-    if (team.status !== 200 || Option.isNone(identity)) {
+    if (Option.isNone(identity)) {
       throw new Error('Convex did not confirm a team for the deployment token.')
     }
 

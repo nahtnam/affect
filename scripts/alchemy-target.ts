@@ -4,9 +4,10 @@ import { isPreviewEmailAddress } from '../convex/lib/previewEmailAddress'
 
 const maxProjectLength = 40
 
-const repositorySlug = Schema.String.check(
-  Schema.isPattern(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u),
-  Schema.isMaxLength(maxProjectLength),
+const repositoryName = Schema.String.check(Schema.isPattern(/^(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/u))
+
+const repositoryOwner = Schema.String.check(
+  Schema.isPattern(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/u),
 )
 
 const hostname = Schema.String.check(
@@ -24,8 +25,8 @@ const numericId = Schema.String.check(
 const actionStage = Schema.String.check(Schema.isPattern(/^(?:prod|pr-[1-9][0-9]{0,8})$/u))
 
 const repositoryTarget = Schema.Struct({
-  slug: repositorySlug,
-  owner: Schema.String.check(Schema.isPattern(/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/iu)),
+  name: repositoryName,
+  owner: repositoryOwner,
   repositoryId: numericId,
   accountId: cloudflareId,
   stage: actionStage,
@@ -143,10 +144,10 @@ export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain:
   }
 
   const repository = env['GITHUB_REPOSITORY'] ?? ''
-  const normalized = String.toLowerCase(repository)
+  const [owner, name] = String.split(repository, '/')
 
   const parsed = Schema.decodeUnknownOption(repositoryTarget)({
-    slug: String.split(normalized, '/')[1],
+    name,
     owner: env['GITHUB_REPOSITORY_OWNER'],
     repositoryId: env['GITHUB_REPOSITORY_ID'],
     accountId: env['ALCHEMY_CLOUDFLARE_ACCOUNT_ID'],
@@ -158,16 +159,26 @@ export const actionsTarget = ({ env, domain }: { env: NodeJS.ProcessEnv; domain:
   }
 
   const target = parsed.value
-  const { slug, ...identity } = target
+  const { name: repoName, ...identity } = target
 
-  if (normalized !== `${String.toLowerCase(target.owner)}/${slug}`) {
+  if (
+    !Schema.is(repositoryOwner)(owner) ||
+    repository !== `${owner}/${repoName}` ||
+    String.toLowerCase(owner) !== String.toLowerCase(target.owner)
+  ) {
     throw new Error('GitHub repository does not match the target owner and project.')
   }
+
+  const lowercaseName = String.toLowerCase(repoName)
+  const separated = String.replaceAll(/[^a-z0-9]+/gu, '-')(lowercaseName)
+  const slug = String.replaceAll(/^-|-$/gu, '')(separated)
+
+  const readable = /^[a-z]/u.test(slug) ? slug : `app-${slug}`
 
   // Reserve the full ID before trimming the slug. The longest PR suffix adds
   // 13 characters to the 40-character project name, within Alchemy's 54 for Workers.
   const suffix = `-r${Number(target.repositoryId).toString(36)}`
-  const prefix = String.takeLeft(slug, maxProjectLength - suffix.length)
+  const prefix = String.takeLeft(readable, maxProjectLength - suffix.length)
   const project = `${String.replace(/-$/u, '')(prefix)}${suffix}`
 
   if (target.stage === 'prod') {

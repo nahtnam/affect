@@ -83,6 +83,9 @@ globalThis.fetch = async (input, init) => {
       process.env.ALCHEMY_ACCESS_EMAILS || process.env.APP_SERVICE || process.env.GH_TOKEN) {
     throw new Error('Inherited provider token')
   }
+  if (path === data.failedRead) {
+    return Response.json({message:'fixture-private-response'}, {status:data.failedStatus})
+  }
   if (path === '/repos/' + data.repository + '/pulls/12') return Response.json(data.live)
   if (path === '/v1/token_details') return Response.json({type:'teamToken',teamId:42})
   if (path === '/workers/subdomain') return ok({subdomain:'example'})
@@ -663,6 +666,34 @@ describe('Alchemy native lifecycle', () => {
       expect(result.requests).toStrictEqual(['GET /repos/test/affect/pulls/12'])
     }
   }, 30_000)
+
+  it('checks a close against the original GitHub repository path', () => {
+    const result = fixture({ 'pr-12': {} }, { ...repo, full_name: 'test/Shop_Web' }).run()
+
+    expect(result.status).toBe(0)
+    expect(result.requests[0]).toBe('GET /repos/test/Shop_Web/pulls/12')
+  })
+
+  it.each([
+    ['close', '/repos/test/affect/pulls/12', 403, 'api.github.com', 'Check the configured token'],
+    ['close', '/repos/test/affect/pulls/12', 503, 'api.github.com', 'Rerun the same job'],
+    ['preview', '/workers/subdomain', 429, 'api.cloudflare.com', 'Rerun the same job'],
+    ['preview', '/v1/token_details', 401, 'api.convex.dev', 'Check the configured token'],
+  ] as const)(
+    'reports a failed %s identity read on %s (HTTP %i) before changes',
+    (mode, failedRead, failedStatus, service, guidance) => {
+      const result = fixture({ failedRead, failedStatus }).run(mode)
+
+      expect([result.status, result.changes]).toStrictEqual([1, []])
+      expect(result.requests.at(-1)).toBe(`GET ${failedRead}`)
+      expect(result.output).toContain(`${service} (HTTP ${failedStatus})`)
+      expect(result.output).toContain(guidance)
+      expect(result.output).not.toMatch(
+        /fixture-private-response|synthetic|fixture-provisioning|fixture-team/u,
+      )
+    },
+    20_000,
+  )
 
   it('rejects missing production inputs before the first network read', () => {
     const result = fixture().run('production')
